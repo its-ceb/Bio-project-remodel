@@ -1,7 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, CalendarClock, CornerDownRight, Loader2, MessageSquareOff, ShieldAlert, Trash2 } from 'lucide-react';
+import {
+  ArrowLeft,
+  CalendarClock,
+  Check,
+  CornerDownRight,
+  ListChecks,
+  Loader2,
+  MessageSquareOff,
+  ShieldAlert,
+  Trash2,
+} from 'lucide-react';
 import { database } from '@/lib/firebase';
-import { get, onValue, ref, remove } from 'firebase/database';
+import { get, onValue, ref, remove, update } from 'firebase/database';
 import { badgeBackgroundStyle, getBadgePresentation, type UserProfileData } from '@/lib/badges';
 
 /* ------------------------------------------------------------------------ */
@@ -14,7 +24,8 @@ import { badgeBackgroundStyle, getBadgePresentation, type UserProfileData } from
 /*   sender (with avatar) → recipient → message → date & time               */
 /* Only records with `deleted: true` in `messages/` are listed. Each card   */
 /* has a Delete button that permanently removes the record from the         */
-/* Realtime Database (and clears any pin pointing at it).                    */
+/* Realtime Database (and clears any pin pointing at it). Cards can also be */
+/* ticked and removed together via Select all / Delete selected.             */
 /* ------------------------------------------------------------------------ */
 
 interface DeletedMessageRecord {
@@ -65,6 +76,11 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState('');
+
+  /* Multi-select: tick several cards (or Select all) and permanently delete them together. */
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [confirmingBulk, setConfirmingBulk] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
   /* Group names (so group receivers show their real name instead of gc_…). */
   useEffect(() => {
@@ -126,35 +142,59 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
     return () => unsubscribe();
   }, []);
 
-  /* Auto-revert the "Confirm delete?" state after a few seconds. */
+  /* Drop ticks for messages that disappeared from the list (deleted elsewhere). */
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => messages.some((msg) => msg.id === id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [messages]);
+
+  /* Auto-revert the "Confirm delete?" states after a few seconds. */
   useEffect(() => {
     if (!confirmingId) return;
     const timer = window.setTimeout(() => setConfirmingId(null), 4000);
     return () => window.clearTimeout(timer);
   }, [confirmingId]);
 
+  useEffect(() => {
+    if (!confirmingBulk) return;
+    const timer = window.setTimeout(() => setConfirmingBulk(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmingBulk]);
+
+  /* Clear every pinned-message record that points at one of the removed ids. */
+  const clearPinsForMessages = async (removedIds: string[], pending: Record<string, unknown>) => {
+    try {
+      const pinsSnapshot = await get(ref(database, 'pinnedMessages'));
+      const pins = pinsSnapshot.val() as Record<string, { messageId?: string }> | null;
+      if (pins) {
+        for (const [scope, pin] of Object.entries(pins)) {
+          if (pin && typeof pin.messageId === 'string' && removedIds.includes(pin.messageId)) {
+            pending[`pinnedMessages/${scope}`] = null;
+          }
+        }
+      }
+    } catch (pinError) {
+      console.error('Could not clear pins for the deleted messages:', pinError);
+    }
+  };
+
   const handlePermanentDelete = async (messageId: string) => {
-    if (deletingId) return;
+    if (deletingId || bulkDeleting) return;
     setDeletingId(messageId);
     setActionError('');
 
     try {
-      await remove(ref(database, `messages/${messageId}`));
-
-      // Clear any pinned-message record that pointed at this message.
-      try {
-        const pinsSnapshot = await get(ref(database, 'pinnedMessages'));
-        const pins = pinsSnapshot.val() as Record<string, { messageId?: string }> | null;
-        if (pins) {
-          for (const [scope, pin] of Object.entries(pins)) {
-            if (pin && pin.messageId === messageId) {
-              await remove(ref(database, `pinnedMessages/${scope}`));
-            }
-          }
-        }
-      } catch (pinError) {
-        console.error('Could not clear pins for the deleted message:', pinError);
+      const updates: Record<string, unknown> = { [`messages/${messageId}`]: null };
+      await clearPinsForMessages([messageId], updates);
+      if (Object.keys(updates).length > 1) {
+        await update(ref(database), updates);
+      } else {
+        await remove(ref(database, `messages/${messageId}`));
       }
+      setSelectedIds((prev) => prev.filter((id) => id !== messageId));
+      setConfirmingBulk(false);
     } catch (err) {
       console.error('Error permanently deleting message:', err);
       setActionError('Could not delete this message. Check your connection and try again.');
@@ -164,11 +204,53 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
     }
   };
 
+  const toggleSelected = (id: string) => {
+    setConfirmingBulk(false);
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const allSelected = messages.length > 0 && messages.every((msg) => selectedIds.includes(msg.id));
+
+  const toggleSelectAll = () => {
+    setConfirmingBulk(false);
+    setSelectedIds(allSelected ? [] : messages.map((msg) => msg.id));
+  };
+
+  /* Permanently delete every ticked message in one atomic multi-path update. */
+  const handleBulkDelete = async () => {
+    if (bulkDeleting || deletingId) return;
+    const ids = selectedIds.filter((id) => messages.some((msg) => msg.id === id));
+    if (ids.length === 0) {
+      setSelectedIds([]);
+      setConfirmingBulk(false);
+      return;
+    }
+
+    setBulkDeleting(true);
+    setActionError('');
+    try {
+      const updates: Record<string, unknown> = {};
+      ids.forEach((id) => {
+        updates[`messages/${id}`] = null;
+      });
+      await clearPinsForMessages(ids, updates);
+      await update(ref(database), updates);
+      setSelectedIds([]);
+      setConfirmingBulk(false);
+    } catch (err) {
+      console.error('Error permanently deleting selected messages:', err);
+      setActionError('Could not delete the selected messages. Check your connection and try again.');
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
   const total = messages.length;
   const subtitle = useMemo(
     () => `${total} deleted message${total === 1 ? '' : 's'}`,
     [total]
   );
+  const selectedCount = selectedIds.length;
 
   return (
     <div className="fixed inset-0 z-[10000] flex flex-col bg-[#0b141a] font-sans text-slate-100">
@@ -191,6 +273,51 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
           <ShieldAlert className="h-3 w-3" /> Founder only
         </span>
       </header>
+
+      {/* MULTI-SELECT TOOLBAR */}
+      {total > 0 && (
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-slate-800 bg-[#111b21]/95 px-3 py-2 sm:px-5">
+          <button
+            type="button"
+            onClick={toggleSelectAll}
+            disabled={bulkDeleting}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#1f2c34] px-2.5 py-1.5 text-[11px] font-bold text-slate-200 transition-colors hover:bg-slate-700 hover:text-white disabled:opacity-60"
+          >
+            <ListChecks className="h-3.5 w-3.5 text-emerald-400" />
+            {allSelected ? 'Clear all' : 'Select all'}
+          </button>
+          <span className="text-[11px] font-semibold text-slate-400">
+            {selectedCount} selected
+          </span>
+          <button
+            type="button"
+            disabled={selectedCount === 0 || bulkDeleting || !!deletingId}
+            onClick={() => {
+              if (bulkDeleting) return;
+              if (confirmingBulk) void handleBulkDelete();
+              else setConfirmingBulk(true);
+            }}
+            className={`ml-auto flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+              confirmingBulk
+                ? 'border-red-500 bg-red-600 text-white hover:bg-red-500'
+                : 'border-red-500/30 bg-red-500/10 text-red-300 hover:bg-red-600 hover:text-white'
+            }`}
+          >
+            {bulkDeleting ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Deleting…
+              </>
+            ) : (
+              <>
+                <Trash2 className="h-3.5 w-3.5" />
+                {confirmingBulk
+                  ? `Confirm delete ${selectedCount}?`
+                  : `Delete selected${selectedCount > 0 ? ` (${selectedCount})` : ''}`}
+              </>
+            )}
+          </button>
+        </div>
+      )}
 
       {/* SCROLLABLE LIST */}
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-5">
@@ -220,14 +347,36 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
               const initial = (msg.sender || '?').slice(0, 2).toUpperCase();
               const isConfirming = confirmingId === msg.id;
               const isDeleting = deletingId === msg.id;
+              const isSelected = selectedIds.includes(msg.id);
+              const busy = bulkDeleting || (!!deletingId && !isDeleting);
 
               return (
                 <article
                   key={msg.id}
-                  className="rounded-2xl border border-slate-700/70 bg-[#1f2c34] p-4 shadow-lg shadow-black/20 sm:p-5"
+                  className={`rounded-2xl border p-4 shadow-lg shadow-black/20 transition-colors sm:p-5 ${
+                    isSelected
+                      ? 'border-emerald-500/70 bg-[#1f2c34] ring-1 ring-emerald-500/50'
+                      : 'border-slate-700/70 bg-[#1f2c34]'
+                  }`}
                 >
-                  {/* Sender + avatar, delete button on the right */}
+                  {/* Sender + avatar, checkbox on the left, delete button on the right */}
                   <div className="flex items-start gap-3">
+                    <button
+                      type="button"
+                      onClick={() => toggleSelected(msg.id)}
+                      disabled={bulkDeleting || isDeleting}
+                      aria-pressed={isSelected}
+                      aria-label={isSelected ? 'Unselect this message' : 'Select this message'}
+                      title={isSelected ? 'Unselect' : 'Select'}
+                      className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border-2 transition-colors disabled:opacity-50 ${
+                        isSelected
+                          ? 'border-emerald-400 bg-emerald-500 text-white'
+                          : 'border-slate-400 bg-slate-900/90 text-transparent hover:border-emerald-400 hover:text-emerald-400/50'
+                      }`}
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                    </button>
+
                     {profile?.avatarUrl ? (
                       <img
                         src={profile.avatarUrl}
@@ -262,11 +411,11 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
                     <button
                       type="button"
                       onClick={() => {
-                        if (isDeleting) return;
+                        if (isDeleting || busy) return;
                         if (isConfirming) void handlePermanentDelete(msg.id);
                         else setConfirmingId(msg.id);
                       }}
-                      disabled={isDeleting}
+                      disabled={isDeleting || busy}
                       className={`shrink-0 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors ${
                         isConfirming
                           ? 'border-red-500 bg-red-600 text-white hover:bg-red-500'
