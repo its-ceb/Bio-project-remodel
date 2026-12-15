@@ -7,6 +7,7 @@ import {
   ListChecks,
   Loader2,
   MessageSquareOff,
+  RotateCcw,
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
@@ -81,6 +82,8 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [confirmingBulk, setConfirmingBulk] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [bulkRestoring, setBulkRestoring] = useState(false);
 
   /* Group names (so group receivers show their real name instead of gc_…). */
   useEffect(() => {
@@ -180,8 +183,28 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
     }
   };
 
+  /* Restore: flip the soft-delete flags back (deleted: false, deletedAt removed)
+     so the message shows up in the normal chat again. */
+  const handleRestore = async (messageId: string) => {
+    if (restoringId || bulkRestoring || deletingId || bulkDeleting) return;
+    setRestoringId(messageId);
+    setActionError('');
+    setConfirmingId(null);
+    setConfirmingBulk(false);
+    try {
+      await update(ref(database, `messages/${messageId}`), { deleted: false, deletedAt: null });
+      setSelectedIds((prev) => prev.filter((id) => id !== messageId));
+    } catch (err) {
+      console.error('Error restoring message:', err);
+      setActionError('Could not restore this message. Check your connection and try again.');
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  /* Power-delete buttons are unavailable while any restore is in flight. */
   const handlePermanentDelete = async (messageId: string) => {
-    if (deletingId || bulkDeleting) return;
+    if (deletingId || bulkDeleting || restoringId || bulkRestoring) return;
     setDeletingId(messageId);
     setActionError('');
 
@@ -218,7 +241,7 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
 
   /* Permanently delete every ticked message in one atomic multi-path update. */
   const handleBulkDelete = async () => {
-    if (bulkDeleting || deletingId) return;
+    if (bulkDeleting || deletingId || bulkRestoring || restoringId) return;
     const ids = selectedIds.filter((id) => messages.some((msg) => msg.id === id));
     if (ids.length === 0) {
       setSelectedIds([]);
@@ -242,6 +265,34 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
       setActionError('Could not delete the selected messages. Check your connection and try again.');
     } finally {
       setBulkDeleting(false);
+    }
+  };
+
+  /* Restore every ticked message in one atomic update (deleted: false, deletedAt cleared). */
+  const handleBulkRestore = async () => {
+    if (bulkRestoring || restoringId || deletingId || bulkDeleting) return;
+    const ids = selectedIds.filter((id) => messages.some((msg) => msg.id === id));
+    if (ids.length === 0) {
+      setSelectedIds([]);
+      return;
+    }
+
+    setBulkRestoring(true);
+    setActionError('');
+    setConfirmingBulk(false);
+    try {
+      const updates: Record<string, unknown> = {};
+      ids.forEach((id) => {
+        updates[`messages/${id}/deleted`] = false;
+        updates[`messages/${id}/deletedAt`] = null;
+      });
+      await update(ref(database), updates);
+      setSelectedIds([]);
+    } catch (err) {
+      console.error('Error restoring selected messages:', err);
+      setActionError('Could not restore the selected messages. Check your connection and try again.');
+    } finally {
+      setBulkRestoring(false);
     }
   };
 
@@ -280,7 +331,7 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
           <button
             type="button"
             onClick={toggleSelectAll}
-            disabled={bulkDeleting}
+            disabled={bulkDeleting || bulkRestoring || !!deletingId || !!restoringId}
             className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#1f2c34] px-2.5 py-1.5 text-[11px] font-bold text-slate-200 transition-colors hover:bg-slate-700 hover:text-white disabled:opacity-60"
           >
             <ListChecks className="h-3.5 w-3.5 text-emerald-400" />
@@ -291,7 +342,24 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
           </span>
           <button
             type="button"
-            disabled={selectedCount === 0 || bulkDeleting || !!deletingId}
+            disabled={selectedCount === 0 || bulkRestoring || !!restoringId || bulkDeleting || !!deletingId}
+            onClick={() => void handleBulkRestore()}
+            className="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-[11px] font-bold text-emerald-300 transition-colors hover:bg-emerald-600 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {bulkRestoring ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Restoring…
+              </>
+            ) : (
+              <>
+                <RotateCcw className="h-3.5 w-3.5" />
+                Restore selected{selectedCount > 0 ? ` (${selectedCount})` : ''}
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            disabled={selectedCount === 0 || bulkRestoring || !!restoringId || bulkDeleting || !!deletingId}
             onClick={() => {
               if (bulkDeleting) return;
               if (confirmingBulk) void handleBulkDelete();
@@ -347,8 +415,11 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
               const initial = (msg.sender || '?').slice(0, 2).toUpperCase();
               const isConfirming = confirmingId === msg.id;
               const isDeleting = deletingId === msg.id;
+              const isRestoring = restoringId === msg.id;
               const isSelected = selectedIds.includes(msg.id);
-              const busy = bulkDeleting || (!!deletingId && !isDeleting);
+              /* Any in-flight action on this card blocks the others. */
+              const rowBusy = bulkDeleting || bulkRestoring || isRestoring || isDeleting;
+              const busy = rowBusy || (!!deletingId && !isDeleting) || (!!restoringId && !isRestoring);
 
               return (
                 <article
@@ -364,7 +435,7 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
                     <button
                       type="button"
                       onClick={() => toggleSelected(msg.id)}
-                      disabled={bulkDeleting || isDeleting}
+                      disabled={rowBusy}
                       aria-pressed={isSelected}
                       aria-label={isSelected ? 'Unselect this message' : 'Select this message'}
                       title={isSelected ? 'Unselect' : 'Select'}
@@ -408,31 +479,50 @@ export default function DeletedMessagesReviewer({ userProfiles, onBack }: Delete
                       </p>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (isDeleting || busy) return;
-                        if (isConfirming) void handlePermanentDelete(msg.id);
-                        else setConfirmingId(msg.id);
-                      }}
-                      disabled={isDeleting || busy}
-                      className={`shrink-0 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors ${
-                        isConfirming
-                          ? 'border-red-500 bg-red-600 text-white hover:bg-red-500'
-                          : 'border-red-500/30 bg-red-500/10 text-red-300 hover:bg-red-600 hover:text-white'
-                      } disabled:cursor-not-allowed disabled:opacity-60`}
-                    >
-                      {isDeleting ? (
-                        <span className="flex items-center gap-1.5">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Deleting…
-                        </span>
-                      ) : (
-                        <span className="flex items-center gap-1.5">
-                          <Trash2 className="h-3.5 w-3.5" />
-                          {isConfirming ? 'Confirm delete?' : 'Delete'}
-                        </span>
-                      )}
-                    </button>
+                    <div className="flex shrink-0 flex-col items-stretch gap-1.5 sm:flex-row sm:items-center">
+                      <button
+                        type="button"
+                        onClick={() => void handleRestore(msg.id)}
+                        disabled={busy || isDeleting || bulkDeleting}
+                        title="Put this message back in the chat"
+                        className="flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-bold text-emerald-300 transition-colors hover:bg-emerald-600 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {isRestoring ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" /> Restoring…
+                          </>
+                        ) : (
+                          <>
+                            <RotateCcw className="h-3.5 w-3.5" /> Restore
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isDeleting || busy) return;
+                          if (isConfirming) void handlePermanentDelete(msg.id);
+                          else setConfirmingId(msg.id);
+                        }}
+                        disabled={isDeleting || busy}
+                        className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors ${
+                          isConfirming
+                            ? 'border-red-500 bg-red-600 text-white hover:bg-red-500'
+                            : 'border-red-500/30 bg-red-500/10 text-red-300 hover:bg-red-600 hover:text-white'
+                        } disabled:cursor-not-allowed disabled:opacity-60`}
+                      >
+                        {isDeleting ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" /> Deleting…
+                          </>
+                        ) : (
+                          <>
+                            <Trash2 className="h-3.5 w-3.5" />
+                            {isConfirming ? 'Confirm delete?' : 'Delete'}
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   {/* Message content in its own inset frame */}
