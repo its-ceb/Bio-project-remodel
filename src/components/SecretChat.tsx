@@ -144,13 +144,77 @@ const pinScopeKey = (channelKey: string, username: string) => {
   return `dm_${[channelKey, username].sort().join('__')}`;
 };
 
+/* ------------------------------------------------------------------ */
+/* Session persistence helpers (localStorage can be blocked)           */
+/* ------------------------------------------------------------------ */
+const SESSION_STORAGE_KEY = 'secret_chat_user';
+// Shown on the login screen when the signed-in account no longer exists.
+const ACCOUNT_REMOVED_MESSAGE = 'Your account no longer exists, so you have been signed out.';
+// Don't leave the app on a spinner forever when the startup account check is
+// slow/offline; the live account watcher still signs out if the account is gone.
+const SESSION_CHECK_TIMEOUT_MS = 6000;
+// A rename removes the old `users/{name}` key in the same atomic update that
+// creates the new one, so give the session a moment to move to the new name.
+const RENAME_GRACE_MS = 10000;
+
+const readStoredChatUser = (): string | null => {
+  try {
+    return localStorage.getItem(SESSION_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+};
+
+const persistStoredChatUser = (username: string) => {
+  try {
+    localStorage.setItem(SESSION_STORAGE_KEY, username);
+  } catch {
+    // The in-memory session still works for this visit.
+  }
+};
+
+const clearStoredChatUser = () => {
+  try {
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // Nothing to clear when storage is unavailable.
+  }
+};
+
+interface StoredUserRecord {
+  password?: string;
+  profile?: UserProfileData;
+}
+
+type StoredUsers = Record<string, StoredUserRecord | null>;
+
+/** Turns the raw `users` node into the account list + profile map the UI uses. */
+const parseStoredUsers = (value: unknown) => {
+  const users: string[] = [];
+  const profiles: Record<string, UserProfileData> = {};
+
+  if (value && typeof value === 'object') {
+    Object.entries(value as StoredUsers).forEach(([username, record]) => {
+      if (!record) return;
+      users.push(username);
+      if (typeof record === 'object' && record.profile) {
+        profiles[username] = record.profile;
+      }
+    });
+  }
+
+  return { users, profiles };
+};
+
 export default function SecretChat({ onClose }: SecretChatProps) {
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [usernameInput, setUsernameInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
-  const [currentUser, setCurrentUser] = useState<string | null>(() => {
-    return localStorage.getItem('secret_chat_user');
-  });
+  // A session restored from localStorage is only trusted after Firebase
+  // confirms the account still exists (see the startup check below), so the
+  // chat UI never renders or writes for an account that has been deleted.
+  const [currentUser, setCurrentUser] = useState<string | null>(null);
+  const [isVerifyingSession, setIsVerifyingSession] = useState<boolean>(() => Boolean(readStoredChatUser()));
   const [authError, setAuthError] = useState('');
 
   const [userProfiles, setUserProfiles] = useState<Record<string, UserProfileData>>({});
@@ -329,26 +393,151 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     return () => clearInterval(interval);
   }, []);
 
+  // Timestamp of the last local rename, so the watcher does not mistake the
+  // brief disappearance of the old key for an account deletion.
+  const accountRenameRef = useRef<{ from: string; to: string; at: number } | null>(null);
+  // Guard so the "account removed" sign-out only runs once per session.
+  const accountRemovedHandledRef = useRef(false);
+  // Ref mirror of currentUser so the always-on account watcher sees the latest session.
+  const currentUserRef = useRef<string | null>(null);
+
+  // Single place to switch the signed-in account: keeps the ref in sync
+  // immediately (the watcher may run again before React flushes effects).
+  const applyCurrentUser = (username: string | null) => {
+    currentUserRef.current = username;
+    setCurrentUser(username);
+  };
+
   const fetchUsersAndProfiles = async () => {
     try {
       const usersRef = ref(database, 'users');
       const snapshot = await get(usersRef);
-      if (snapshot.exists()) {
-        const usersObj = snapshot.val();
-        setAllUsers(Object.keys(usersObj));
-
-        const profilesMap: Record<string, UserProfileData> = {};
-        Object.entries(usersObj).forEach(([uname, val]: [string, any]) => {
-          if (val.profile) {
-            profilesMap[uname] = val.profile;
-          }
-        });
-        setUserProfiles(profilesMap);
-      }
+      const { users, profiles } = parseStoredUsers(snapshot.exists() ? snapshot.val() : null);
+      setAllUsers(users);
+      setUserProfiles(profiles);
     } catch (err) {
       console.error('Error fetching users:', err);
     }
   };
+
+  const clearSessionForRemovedAccount = () => {
+    if (accountRemovedHandledRef.current) return;
+    accountRemovedHandledRef.current = true;
+    clearStoredChatUser();
+    applyCurrentUser(null);
+    setActiveChannel('general');
+    setManualConversations([]);
+    setShowAdministrationModal(false);
+    setEditingProfile(false);
+    setInspectingUser(null);
+    setAuthMode('login');
+    setAuthError(ACCOUNT_REMOVED_MESSAGE);
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* LIVE ACCOUNTS WATCHER + SESSION CHECK                              */
+  /* One subscription on `users` keeps the account list, the profiles    */
+  /* and the signed-in session in sync with Firebase:                    */
+  /*  - A session restored from localStorage is only trusted once this   */
+  /*    snapshot confirms the account still exists. If it was deleted    */
+  /*    while the app was closed, the stale session is cleared and the   */
+  /*    login screen is shown.                                           */
+  /*  - If the founder deletes an account while that user is online,     */
+  /*    their client sees the key vanish here and is signed out          */
+  /*    immediately (React state + localStorage).                        */
+  /* ------------------------------------------------------------------ */
+  useEffect(() => {
+    let pendingVerification = Boolean(readStoredChatUser());
+    let latestUsers: string[] = [];
+    let graceTimerId: number | undefined;
+
+    const evaluateSignedInAccount = (users: string[]) => {
+      const signedInUser = currentUserRef.current;
+      if (!signedInUser) return;
+
+      if (users.includes(signedInUser)) {
+        accountRemovedHandledRef.current = false;
+        // A rename marker is finished once the new name is live, or stale
+        // once its grace window has passed.
+        const rename = accountRenameRef.current;
+        if (
+          rename &&
+          (rename.to === signedInUser || Date.now() - rename.at > RENAME_GRACE_MS)
+        ) {
+          accountRenameRef.current = null;
+        }
+        return;
+      }
+
+      // The signed-in username is missing from the accounts list. Ignore the
+      // gap left by an in-flight rename until the new key has landed.
+      const pendingRename = accountRenameRef.current;
+      if (pendingRename && pendingRename.from === signedInUser) {
+        if (users.includes(pendingRename.to)) {
+          accountRenameRef.current = null;
+          persistStoredChatUser(pendingRename.to);
+          applyCurrentUser(pendingRename.to);
+          return;
+        }
+        const remaining = RENAME_GRACE_MS - (Date.now() - pendingRename.at);
+        if (remaining > 0) {
+          // Re-check when the grace window closes in case no further snapshot
+          // arrives (a rename that failed should still sign out).
+          if (graceTimerId !== undefined) window.clearTimeout(graceTimerId);
+          graceTimerId = window.setTimeout(() => {
+            graceTimerId = undefined;
+            evaluateSignedInAccount(latestUsers);
+          }, remaining + 50);
+          return;
+        }
+        accountRenameRef.current = null;
+      }
+
+      clearSessionForRemovedAccount();
+    };
+
+    const usersRef = ref(database, 'users');
+    const unsubscribeUsers = onValue(usersRef, (snapshot) => {
+      const { users, profiles } = parseStoredUsers(snapshot.exists() ? snapshot.val() : null);
+      latestUsers = users;
+      setAllUsers(users);
+      setUserProfiles(profiles);
+
+      // Startup: confirm the stored session against the authoritative list.
+      if (pendingVerification) {
+        pendingVerification = false;
+        const restoredUser = readStoredChatUser();
+        setIsVerifyingSession(false);
+        if (restoredUser && users.includes(restoredUser)) {
+          accountRemovedHandledRef.current = false;
+          applyCurrentUser(restoredUser);
+        } else {
+          clearStoredChatUser();
+          if (restoredUser) setAuthError(ACCOUNT_REMOVED_MESSAGE);
+        }
+        return;
+      }
+
+      evaluateSignedInAccount(users);
+    });
+
+    // Don't block the app forever if Firebase is unreachable; once a snapshot
+    // does arrive, the signed-in check above still signs out a deleted user.
+    const timeoutId = window.setTimeout(() => {
+      if (!pendingVerification) return;
+      pendingVerification = false;
+      setIsVerifyingSession(false);
+      const restoredUser = readStoredChatUser();
+      if (restoredUser) applyCurrentUser(restoredUser);
+    }, SESSION_CHECK_TIMEOUT_MS);
+
+    return () => {
+      window.clearTimeout(timeoutId);
+      if (graceTimerId !== undefined) window.clearTimeout(graceTimerId);
+      unsubscribeUsers();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (!currentUser) return;
@@ -362,7 +551,13 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       setOnlineUsers(snapshot.val() || {});
     });
 
-    return () => unsubscribePresence();
+    return () => {
+      unsubscribePresence();
+      // Leaving the chat or being signed out should clear this client's
+      // online marker; otherwise a deleted/removed account looks "online"
+      // in the participants list until the socket disconnects.
+      remove(userPresenceRef).catch(() => {});
+    };
   }, [currentUser]);
 
   /* ------------------------------------------------------------------ */
@@ -761,8 +956,9 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             bio: 'Hello! I am using NEET Bio Chat.',
           },
         });
-        localStorage.setItem('secret_chat_user', cleanUser);
-        setCurrentUser(cleanUser);
+        persistStoredChatUser(cleanUser);
+        accountRemovedHandledRef.current = false;
+        applyCurrentUser(cleanUser);
       } else {
         if (!snapshot.exists()) {
           setAuthError('User does not exist. Please sign up first.');
@@ -771,8 +967,9 @@ export default function SecretChat({ onClose }: SecretChatProps) {
 
         const userData = snapshot.val();
         if (userData.password === cleanPass) {
-          localStorage.setItem('secret_chat_user', cleanUser);
-          setCurrentUser(cleanUser);
+          persistStoredChatUser(cleanUser);
+          accountRemovedHandledRef.current = false;
+          applyCurrentUser(cleanUser);
         } else {
           setAuthError('Incorrect password.');
         }
@@ -787,8 +984,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     if (currentUser) {
       set(ref(database, `presence/${currentUser}`), null);
     }
-    localStorage.removeItem('secret_chat_user');
-    setCurrentUser(null);
+    clearStoredChatUser();
+    applyCurrentUser(null);
     setActiveChannel('general');
     setManualConversations([]);
   };
@@ -1203,6 +1400,14 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     };
 
     try {
+      // A badge belongs to an existing account. Writing to a username that was
+      // just deleted would recreate a stub `users/{name}` entry and put the
+      // deleted account back in the accounts list.
+      const targetAccountSnap = await get(ref(database, `users/${grantTargetUser}`));
+      if (!targetAccountSnap.exists()) {
+        setBadgeFormError(`@${grantTargetUser} no longer exists.`);
+        return;
+      }
       const targetRef = ref(database, `users/${grantTargetUser}/profile`);
       await update(targetRef, badgeData);
       await fetchUsersAndProfiles();
@@ -2194,6 +2399,20 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       document.body
     );
   };
+
+  if (isVerifyingSession) {
+    return (
+      <div className="secret-chat chat-liquid fixed inset-0 z-50 flex h-[100dvh] min-h-[100dvh] items-center justify-center bg-slate-950 p-4 font-sans text-slate-100">
+        <div className="chat-auth-card relative w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 text-center shadow-2xl sm:rounded-3xl sm:p-8">
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-500/20 bg-emerald-500/10 text-emerald-400">
+            <Loader2 className="h-7 w-7 animate-spin" />
+          </div>
+          <h2 className="text-lg font-bold">Checking your account…</h2>
+          <p className="mt-1 text-xs text-slate-400">Restoring your secure chat session.</p>
+        </div>
+      </div>
+    );
+  }
 
   if (!currentUser) {
     return (
@@ -3814,6 +4033,16 @@ export default function SecretChat({ onClose }: SecretChatProps) {
           currentProfile={userProfiles[currentUser] || {}}
           onClose={() => setEditingProfile(false)}
           onProfileUpdated={fetchUsersAndProfiles}
+          onUsernameWillChange={(from, to) => {
+            accountRenameRef.current = { from, to, at: Date.now() };
+          }}
+          onUsernameChanged={(newUsername) => {
+            accountRenameRef.current = null;
+            accountRemovedHandledRef.current = false;
+            persistStoredChatUser(newUsername);
+            applyCurrentUser(newUsername);
+          }}
+          onAccountRemoved={clearSessionForRemovedAccount}
         />
       )}
 

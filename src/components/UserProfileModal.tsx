@@ -17,6 +17,13 @@ interface UserProfileModalProps {
      the new username (state + localStorage). Optional: without it the modal
      falls back to updating localStorage itself. */
   onUsernameChanged?: (newUsername: string) => void;
+  /* Called with (oldUsername, newUsername) just before the rename writes.
+     The parent uses it so the moment where the old account key disappears is
+     not mistaken for the account being deleted. */
+  onUsernameWillChange?: (oldUsername: string, newUsername: string) => void;
+  /* Called when a save discovers this account no longer exists in Firebase
+     (e.g. the founder deleted it from another device). The parent signs out. */
+  onAccountRemoved?: () => void;
 }
 
 const IMGBB_API_KEY = '9e341096967527234e9d141032f6a8c5';
@@ -34,6 +41,8 @@ export default function UserProfileModal({
   onClose,
   onProfileUpdated,
   onUsernameChanged,
+  onUsernameWillChange,
+  onAccountRemoved,
 }: UserProfileModalProps) {
   const [bio, setBio] = useState(currentProfile.bio || '');
   const [avatarUrl, setAvatarUrl] = useState(currentProfile.avatarUrl || '');
@@ -227,6 +236,13 @@ export default function UserProfileModal({
     setSaving(true);
 
     try {
+      /* ------------- confirm the account still exists -------------- */
+      const accountSnap = await get(ref(database, `users/${username}`));
+      if (!accountSnap.exists()) {
+        onAccountRemoved?.();
+        return;
+      }
+
       /* ------------- verify the current password -------------- */
       let existingPassword = '';
       if (needsCurrentPassword) {
@@ -276,6 +292,7 @@ export default function UserProfileModal({
 
       /* ---------------- write ---------------- */
       if (usernameChanged) {
+        onUsernameWillChange?.(username, trimmedUsername);
         await migrateAccount(username, trimmedUsername, finalPassword, updatePayload);
       } else {
         await update(ref(database, `users/${username}/profile`), updatePayload);
