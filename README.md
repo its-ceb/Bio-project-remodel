@@ -1,3 +1,20 @@
 # bio-project-work
 
 find the hidden thing
+
+## Saving changes
+
+- `npm run save` — typecheck, commit as the next `testNN` (e.g. `test33`) and push the current branch.
+- `npm run promote` — fast-forward `main` to the current branch (or open a PR if `main` has moved).
+
+See [docs/TEST_WORKFLOW.md](docs/TEST_WORKFLOW.md) for details.
+
+## 17th-of-the-month heart theme
+
+SecretChat switches to a pink / black / creme theme with hearts falling down the right side of the window on the **17th of every month only**. It is a separate layer:
+
+- `src/lib/heartDay.ts` — `isHeartThemeDay()` (17th check, local time) and the accent palette.
+- `src/heart-theme.css` — the theme itself, scoped under `.chat-heart-day`; inert on every other day.
+- `src/components/HeartDayOverlay.tsx` — the falling hearts (decorative, hidden under reduced-motion).
+
+Preview it any day by adding `?heartday=1` to the site URL (`?heartday=0` forces it off).

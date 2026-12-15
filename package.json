@@ -11,7 +11,9 @@
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
     "cf:dev": "wrangler dev --remote",
     "cf:check": "wrangler deploy --dry-run",
-    "cf:deploy": "wrangler deploy"
+    "cf:deploy": "wrangler deploy",
+    "save": "./scripts/save.sh",
+    "promote": "./scripts/promote.sh"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.4",
