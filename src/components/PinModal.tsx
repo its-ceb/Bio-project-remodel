@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Lock, X, ShieldAlert } from 'lucide-react';
+import { fetchChatEntryCode, normaliseChatEntryCode } from '@/lib/chatEntryCode';
 
 interface PinModalProps {
   onSuccess: () => void;
@@ -9,10 +10,19 @@ interface PinModalProps {
 export default function PinModal({ onSuccess, onClose }: PinModalProps) {
   const [pin, setPin] = useState('');
   const [error, setError] = useState(false);
+  const [checking, setChecking] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (pin === '6767') {
+    if (checking) return;
+
+    setChecking(true);
+    // Read the current code from Firebase on each attempt so a change made by
+    // the founder in Settings applies immediately (falls back to 6767 offline).
+    const expected = await fetchChatEntryCode();
+    setChecking(false);
+
+    if (normaliseChatEntryCode(pin) === expected) {
       onSuccess();
     } else {
       setError(true);
@@ -42,6 +52,7 @@ export default function PinModal({ onSuccess, onClose }: PinModalProps) {
           <div>
             <input
               type="password"
+              inputMode="numeric"
               maxLength={4}
               value={pin}
               onChange={(e) => {
@@ -65,9 +76,10 @@ export default function PinModal({ onSuccess, onClose }: PinModalProps) {
 
           <button
             type="submit"
-            className="w-full rounded-2xl bg-slate-900 py-3.5 text-sm font-bold text-white shadow-lg hover:bg-slate-800 transition-all active:scale-[0.98]"
+            disabled={checking}
+            className="w-full rounded-2xl bg-slate-900 py-3.5 text-sm font-bold text-white shadow-lg hover:bg-slate-800 transition-all active:scale-[0.98] disabled:opacity-60"
           >
-            Unlock Channel
+            {checking ? 'Checking…' : 'Unlock Channel'}
           </button>
         </form>
       </div>
