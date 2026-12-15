@@ -16,5 +16,6 @@ SecretChat switches to a pink / black / creme theme on the **17th of every month
 - `src/lib/heartDay.ts` — `isHeartThemeDay()` (17th check, local time) and the accent palette.
 - `src/heart-theme.css` — the theme itself, scoped under `.chat-heart-day`; inert on every other day.
 - `src/components/HeartDayOverlay.tsx` — the hanging heart ornaments and falling hearts (decorative; still and static under reduced-motion).
+- `src/components/MusicPlayer.tsx` + `src/lib/music.ts` — sidebar YouTube music search/player shown above Channels on the day (searches via the Cloudflare Worker `music` action, with public Invidious/Piped mirrors as a keyless fallback; plays audio through YouTube's IFrame Player API).
 
 Preview it any day by adding `?heartday=1` to the site URL (`?heartday=0` forces it off).
