@@ -1,6 +1,8 @@
+import { searchYouTubeMusic } from './youtubeMusic';
+
 type ClientRole = 'user' | 'model';
 type WorkerRole = 'system' | 'user' | 'assistant';
-type AiAction = 'chat' | 'flashcards' | 'mcqs';
+type AiAction = 'chat' | 'flashcards' | 'mcqs' | 'music';
 
 interface Env {
   AI: {
@@ -23,6 +25,8 @@ interface AiRequest {
   unit?: string;
   count?: number;
   avoid?: string[];
+  /** Music search only: the text the user typed. */
+  query?: string;
 }
 
 const DEFAULT_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
@@ -244,6 +248,13 @@ export default {
     }
 
     try {
+      if (body.action === 'music') {
+        const query = typeof body.query === 'string' ? body.query.trim() : '';
+        if (!query) return json({ error: 'Type something to search for.' }, { status: 400 }, cors);
+        const tracks = await searchYouTubeMusic(query);
+        return json({ tracks }, { status: 200 }, cors);
+      }
+
       let text: string;
       if (body.action === 'chat') text = await runChat(env, body);
       else if (body.action === 'flashcards') text = await runFlashcards(env, body);

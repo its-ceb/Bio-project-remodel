@@ -64,6 +64,16 @@ Then restart Vite:
 npm run dev
 ```
 
+## Music search action (heart-day player)
+
+The same Worker also answers `action: "music"` with a YouTube search for the 17th-of-month music player. It performs the search server-side (YouTube's public web endpoint blocks direct browser calls via CORS) and returns a compact list of
+
+```json
+{ "tracks": [{ "id": "dQw4w9WgXcQ", "title": "...", "channel": "...", "duration": "3:33" }] }
+```
+
+Redeploy the Worker (`npm run cf:deploy`) after pulling this change so the live Worker knows the `music` action. Older Workers return `400 Unknown AI action` for it, and the app then falls back to public Invidious/Piped mirrors. No new binding, key or environment variable is needed.
+
 ## Model and quota
 
 The default Worker model is `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, which supports Cloudflare Workers AI JSON Mode for structured flashcard and MCQ responses. The project keeps compact request limits: concise tutor answers, four flashcards at a time, and five MCQs at a time.

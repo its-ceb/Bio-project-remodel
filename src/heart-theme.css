@@ -279,6 +279,14 @@
   border-radius: 9999px;
 }
 
+/* Heart-day music player: matches the sidebar glass surfaces. */
+.secret-chat.chat-liquid.chat-heart-day .chat-music-player {
+  background: rgb(30 16 24 / 0.72);
+  border-color: rgb(246 234 215 / 0.14);
+  -webkit-backdrop-filter: blur(16px) saturate(145%);
+  backdrop-filter: blur(16px) saturate(145%);
+}
+
 /* Auth card sits above the falling-hearts strip (still below modals). */
 .chat-heart-day .chat-auth-card {
   z-index: 36;
@@ -345,6 +353,8 @@
 .chat-heart-day .bg-emerald-600\/15 { background-color: rgb(224 68 127 / 0.18); }
 .chat-heart-day .bg-emerald-600\/20 { background-color: rgb(224 68 127 / 0.22); }
 .chat-heart-day .bg-emerald-600\/30 { background-color: rgb(224 68 127 / 0.32); }
+.chat-heart-day .bg-emerald-600\/25 { background-color: rgb(224 68 127 / 0.27); }
+.chat-heart-day .hover\:bg-emerald-400:hover { background-color: #ff8ab8; }
 .chat-heart-day .hover\:bg-emerald-600:hover { background-color: #cf3a72; }
 
 /* -- Sky accents (read receipts, media icons) -> pink --------------------- */
@@ -456,6 +466,13 @@
 /* --------------------------------------------------------------------------
    4. Portalled message popup (lives on <body>, outside .secret-chat)
    -------------------------------------------------------------------------- */
+/* Heart-day music player (7th section below): matching glass popover. */
+.chat-heart-day .chat-music-dropdown {
+  background: rgb(32 17 25 / 0.94);
+  border-color: rgb(246 234 215 / 0.18);
+  box-shadow: 0 24px 64px rgb(10 4 8 / 0.55), inset 0 1px 0 rgb(255 255 255 / 0.07);
+}
+
 .chat-heart-day[data-msg-popup] .chat-popover {
   background: rgb(32 17 25 / 0.92);
   border-color: rgb(246 234 215 / 0.18);
@@ -641,7 +658,8 @@
   .secret-chat.chat-liquid.chat-heart-day .chat-composer-input,
   .secret-chat.chat-liquid.chat-heart-day .chat-attachment-choice,
   .secret-chat.chat-liquid.chat-heart-day .profile-editor-card,
-  .secret-chat.chat-liquid.chat-heart-day .profile-inspect-card {
+  .secret-chat.chat-liquid.chat-heart-day .profile-inspect-card,
+  .secret-chat.chat-liquid.chat-heart-day .chat-music-player {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }

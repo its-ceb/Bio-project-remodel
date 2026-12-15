@@ -14,6 +14,7 @@ import UserProfileModal from './UserProfileModal';
 import KlipyGifPicker from './KlipyGifPicker';
 import MessageLinkContent from './ChatLinkPreview';
 import HeartDayOverlay from './HeartDayOverlay';
+import MusicPlayer from './MusicPlayer';
 import { badgeBackgroundStyle, getBadgePresentation, normaliseBadgeColors, type UserProfileData } from '@/lib/badges';
 /* 17th-of-the-month heart theme (pink / black / creme). Separate stylesheet;
    inert unless the heart-day class is applied below. */
@@ -2708,6 +2709,9 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             <LogOut className="h-4 w-4" />
           </button>
         </div>
+
+        {/* HEART DAY MUSIC PLAYER (17th only): search YouTube and play songs */}
+        {isHeartDay && <MusicPlayer />}
 
         {/* CHANNELS, GROUPS & DMS */}
         <div className="flex-1 overflow-y-auto p-2 space-y-5">
