@@ -13,7 +13,11 @@ import { ref, push, onValue, get, set, onDisconnect, update, remove, query, limi
 import UserProfileModal from './UserProfileModal';
 import KlipyGifPicker from './KlipyGifPicker';
 import MessageLinkContent from './ChatLinkPreview';
+import HeartDayOverlay from './HeartDayOverlay';
 import { badgeBackgroundStyle, getBadgePresentation, normaliseBadgeColors, type UserProfileData } from '@/lib/badges';
+/* 17th-of-the-month heart theme (pink / black / creme). Separate stylesheet;
+   inert unless the heart-day class is applied below. */
+import { useHeartThemeDay, getChatAccents, HEART_THEME_CLASS } from '@/lib/heartDay';
 
 interface SecretChatProps {
   onClose: () => void;
@@ -91,10 +95,10 @@ const GROUP_PREFIX = 'gc_';
 const EDIT_WINDOW_MS = 15 * 60 * 1000; // messages can only be edited for 15 minutes
 
 /* Unread indicator shown on the right of every sidebar row (WhatsApp style).
-   true  -> green pill with the unread count  (e.g. 3)
-   false -> plain green dot, no number */
+   true  -> pill with the unread count  (e.g. 3)
+   false -> plain dot, no number.
+   Colour comes from the accent palette (green normally, pink on the 17th). */
 const SHOW_UNREAD_COUNT = true;
-const UNREAD_GREEN = '#25d366';
 
 /* ------------------------------------------------------------------ */
 /* Reactions (Instagram style)                                        */
@@ -207,6 +211,13 @@ const parseStoredUsers = (value: unknown) => {
 };
 
 export default function SecretChat({ onClose }: SecretChatProps) {
+  /* Heart theme (17th of each month): pink/black/creme palette + falling
+     hearts. On all other days `isHeartDay` is false and the roots below keep
+     their regular classes, so the green/black theme renders untouched. */
+  const isHeartDay = useHeartThemeDay();
+  const heartThemeClass = isHeartDay ? ` ${HEART_THEME_CLASS}` : '';
+  const chatAccents = getChatAccents(isHeartDay);
+
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [usernameInput, setUsernameInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
@@ -1477,8 +1488,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     icon.style.opacity = '0';
     icon.style.transform = 'translateY(-50%) scale(0.6)';
     icon.style.backgroundColor = 'transparent';
-    icon.style.borderColor = 'rgba(16, 185, 129, 0.3)';
-    icon.style.color = '#34d399';
+    icon.style.borderColor = chatAccents.swipeIconBorder;
+    icon.style.color = chatAccents.swipeIconColor;
   };
 
   const handleTouchStart = (e: React.TouchEvent, msg: ChatMessage) => {
@@ -1570,14 +1581,14 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       s.armed = armed;
       if (armed) {
         // locked on: fill the icon and give a short haptic tick
-        s.icon.style.backgroundColor = 'rgba(16, 185, 129, 0.25)';
-        s.icon.style.borderColor = '#34d399';
-        s.icon.style.color = '#ffffff';
+        s.icon.style.backgroundColor = chatAccents.swipeIconArmedBackground;
+        s.icon.style.borderColor = chatAccents.swipeIconColor;
+        s.icon.style.color = chatAccents.swipeIconArmedColor;
         buzz(12);
       } else {
         s.icon.style.backgroundColor = 'transparent';
-        s.icon.style.borderColor = 'rgba(16, 185, 129, 0.3)';
-        s.icon.style.color = '#34d399';
+        s.icon.style.borderColor = chatAccents.swipeIconBorder;
+        s.icon.style.color = chatAccents.swipeIconColor;
       }
     }
   };
@@ -2077,7 +2088,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
         <span
           title={`${count} unread message${count === 1 ? '' : 's'}`}
           className="ml-auto h-2.5 w-2.5 shrink-0 rounded-full shadow-sm"
-          style={{ backgroundColor: UNREAD_GREEN }}
+          style={{ backgroundColor: chatAccents.unreadBadge }}
         />
       );
     }
@@ -2086,7 +2097,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       <span
         title={`${count} unread message${count === 1 ? '' : 's'}`}
         className="ml-auto flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 text-[10px] font-bold text-white shadow-sm"
-        style={{ backgroundColor: UNREAD_GREEN }}
+        style={{ backgroundColor: chatAccents.unreadBadge }}
       >
         {label}
       </span>
@@ -2252,6 +2263,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       <div
         ref={portalRef}
         data-msg-popup
+        className={isHeartDay ? HEART_THEME_CLASS : undefined}
         style={{
           position: 'fixed',
           top: popupPos.top,
@@ -2402,7 +2414,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
 
   if (isVerifyingSession) {
     return (
-      <div className="secret-chat chat-liquid fixed inset-0 z-50 flex h-[100dvh] min-h-[100dvh] items-center justify-center bg-slate-950 p-4 font-sans text-slate-100">
+      <div className={`secret-chat chat-liquid${heartThemeClass} fixed inset-0 z-50 flex h-[100dvh] min-h-[100dvh] items-center justify-center bg-slate-950 p-4 font-sans text-slate-100`}>
+        {isHeartDay && <HeartDayOverlay />}
         <div className="chat-auth-card relative w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 text-center shadow-2xl sm:rounded-3xl sm:p-8">
           <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-500/20 bg-emerald-500/10 text-emerald-400">
             <Loader2 className="h-7 w-7 animate-spin" />
@@ -2416,7 +2429,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
 
   if (!currentUser) {
     return (
-      <div className="secret-chat chat-liquid fixed inset-0 z-50 flex h-[100dvh] min-h-[100dvh] items-center justify-center bg-slate-950 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-[max(1rem,env(safe-area-inset-top))] font-sans text-slate-100">
+      <div className={`secret-chat chat-liquid${heartThemeClass} fixed inset-0 z-50 flex h-[100dvh] min-h-[100dvh] items-center justify-center bg-slate-950 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-[max(1rem,env(safe-area-inset-top))] font-sans text-slate-100`}>
+        {isHeartDay && <HeartDayOverlay />}
         <div className="chat-auth-card relative w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-2xl sm:rounded-3xl sm:p-8">
           <button
             onClick={onClose}
@@ -2592,7 +2606,9 @@ export default function SecretChat({ onClose }: SecretChatProps) {
   );
 
   return (
-    <div className="secret-chat chat-liquid fixed inset-0 z-50 flex h-[100dvh] min-h-[100dvh] overflow-hidden bg-[#0b141a] pt-[env(safe-area-inset-top)] font-sans text-slate-100">
+    <div className={`secret-chat chat-liquid${heartThemeClass} fixed inset-0 z-50 flex h-[100dvh] min-h-[100dvh] overflow-hidden bg-[#0b141a] pt-[env(safe-area-inset-top)] font-sans text-slate-100`}>
+      {/* 17th-of-the-month heart theme: falling hearts along the right edge */}
+      {isHeartDay && <HeartDayOverlay />}
       {/* SIDEBAR */}
       <aside className={`chat-sidebar ${mobilePanel === 'list' ? 'flex' : 'hidden'} w-full shrink-0 flex-col border-r border-slate-800 bg-[#111b21] md:flex md:w-64 lg:w-72`}>
         <div
