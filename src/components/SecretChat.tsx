@@ -6,7 +6,8 @@ import {
   MoreVertical, Pin, Settings, Eye, Crown, X, Award,
   Image as ImageIcon, Reply, Loader2, ArrowLeft, Pencil, Check,
   ChevronDown, ChevronRight, Info, UserMinus, Search, Smile, Copy,
-  SmilePlus, ArrowDown, History, Film, Camera
+  SmilePlus, ArrowDown, History, Film, Camera,
+  ListChecks
 } from 'lucide-react';
 import { database } from '@/lib/firebase';
 import { ref, push, onValue, get, set, onDisconnect, update, remove, query, limitToLast } from 'firebase/database';
@@ -15,6 +16,7 @@ import KlipyGifPicker from './KlipyGifPicker';
 import MessageLinkContent from './ChatLinkPreview';
 import HeartDayOverlay from './HeartDayOverlay';
 import MusicPlayer from './MusicPlayer';
+import DeletedMessagesReviewer from './DeletedMessagesReviewer';
 import { badgeBackgroundStyle, getBadgePresentation, normaliseBadgeColors, type UserProfileData } from '@/lib/badges';
 /* 17th-of-the-month heart theme (pink / black / creme). Separate stylesheet;
    inert unless the heart-day class is applied below. */
@@ -56,6 +58,10 @@ interface ChatMessage {
   editedAt?: number;
   // emoji -> { username: true }
   reactions?: Record<string, Record<string, boolean>>;
+  /* Soft delete: the message stays in the database (so the founder's
+     secret reviewer can inspect it) but is hidden from normal chat views. */
+  deleted?: boolean;
+  deletedAt?: number;
 }
 
 interface GroupChat {
@@ -308,6 +314,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showGrantBadgeModal, setShowGrantBadgeModal] = useState(false);
   const [showAdministrationModal, setShowAdministrationModal] = useState(false);
+  // Founder-only deleted-message reviewer (opened by typing 808 in the profile secret box).
+  const [showDeletedReviewer, setShowDeletedReviewer] = useState(false);
   const [adminSearch, setAdminSearch] = useState('');
   const [adminTargetUser, setAdminTargetUser] = useState('');
   const [adminConfirmUsername, setAdminConfirmUsername] = useState('');
@@ -337,6 +345,10 @@ export default function SecretChat({ onClose }: SecretChatProps) {
 
   // Message Options dropdown state
   const [activeMessageMenuId, setActiveMessageMenuId] = useState<string | null>(null);
+  /* WhatsApp-style multi-select: pick several messages and soft-delete them together. */
+  const [selectingMessages, setSelectingMessages] = useState(false);
+  const [selectedMessageIds, setSelectedMessageIds] = useState<string[]>([]);
+  const [isDeletingSelected, setIsDeletingSelected] = useState(false);
   // Emoji reaction picker state
   const [activeReactionPickerId, setActiveReactionPickerId] = useState<string | null>(null);
   const [showMoreReactionEmojis, setShowMoreReactionEmojis] = useState(false);
@@ -838,6 +850,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
         setActiveReactionPickerId(null);
       } else if (actionsVisibleId) {
         setActionsVisibleId(null);
+      } else if (selectingMessages) {
+        exitSelectionMode();
       } else if (showChannelMenu) {
         setShowChannelMenu(false);
       } else if (editingMessage) {
@@ -852,7 +866,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     window.addEventListener('keydown', handleEscape);
     return () => window.removeEventListener('keydown', handleEscape);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeMessageMenuId, activeReactionPickerId, actionsVisibleId, showChannelMenu, editingMessage, replyingTo, expandedImageUrl]);
+  }, [activeMessageMenuId, activeReactionPickerId, actionsVisibleId, selectingMessages, showChannelMenu, editingMessage, replyingTo, expandedImageUrl]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     setInputMessage(e.target.value);
@@ -1061,6 +1075,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
           edited: value.edited || false,
           editedAt: value.editedAt || 0,
           reactions: value.reactions || {},
+          deleted: value.deleted === true,
+          deletedAt: value.deletedAt || 0,
         }));
 
         setRawMessages(loaded);
@@ -1074,6 +1090,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
 
         const dmUsers = new Set<string>();
         loaded.forEach((msg) => {
+          if (msg.deleted) return;
           if (msg.receiver === 'general' || isGroupKey(msg.receiver)) return;
           if (msg.sender === currentUser) dmUsers.add(msg.receiver);
           if (msg.receiver === currentUser) dmUsers.add(msg.sender);
@@ -1081,6 +1098,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
         setMessagePartners(Array.from(dmUsers));
 
         loaded.forEach((msg) => {
+          if (msg.deleted) return;
           const isRelevantChannel =
             (msg.receiver === 'general' && activeChannel === 'general') ||
             (isGroupKey(activeChannel) && msg.receiver === activeChannel) ||
@@ -1190,6 +1208,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             time: new Date(timestamp + index).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             timestamp: timestamp + index,
             readBy: { [currentUser]: true },
+            deleted: false,
             ...(index === 0 && sanitizedReplyTo ? { replyTo: sanitizedReplyTo } : {}),
           }))
         : [{
@@ -1199,6 +1218,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             time: new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             timestamp,
             readBy: { [currentUser]: true },
+            deleted: false,
             ...(sanitizedReplyTo ? { replyTo: sanitizedReplyTo } : {}),
           }];
 
@@ -1281,17 +1301,105 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     }
   };
 
+  /* Deleting a message is a SOFT delete: the record stays in
+     `messages/{id}` with `deleted: true` (and a `deletedAt` timestamp) so the
+     founder can review it in the secret deleted-chat reviewer, while every
+     normal chat view skips `deleted === true` records. Only the founder's
+     reviewer removes the row for good. */
   const handleDeleteMessage = async (msgId: string) => {
     try {
-      const updates: Record<string, null> = { [`messages/${msgId}`]: null };
+      const updates: Record<string, unknown> = {
+        [`messages/${msgId}/deleted`]: true,
+        [`messages/${msgId}/deletedAt`]: Date.now(),
+      };
       if (currentUser && pinnedMessage?.messageId === msgId) {
         updates[`pinnedMessages/${pinScopeKey(activeChannel, currentUser)}`] = null;
       }
       await update(ref(database), updates);
       if (editingMessage?.id === msgId) cancelEditing();
       setActiveMessageMenuId(null);
+      setActiveReactionPickerId(null);
     } catch (err) {
       console.error('Error deleting message:', err);
+    }
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* MULTI-SELECT (WhatsApp style)                                       */
+  /* The 3-dot menu has a Select option; rows then show checkboxes and a */
+  /* bar offers Select all / Delete selected. Deleting selected messages */
+  /* uses exactly the same soft delete (deleted: true) as a single one.  */
+  /* ------------------------------------------------------------------ */
+  const canDeleteMessage = (msg: ChatMessage) =>
+    msg.sender === currentUser || !!(currentUser && userProfiles[currentUser]?.isFounder);
+
+  const enterSelectionMode = (msg: ChatMessage) => {
+    if (!canDeleteMessage(msg)) return;
+    setSelectingMessages(true);
+    setSelectedMessageIds([msg.id]);
+    setActionsVisibleId(null);
+    closeMessagePopup();
+  };
+
+  const exitSelectionMode = () => {
+    setSelectingMessages(false);
+    setSelectedMessageIds([]);
+    setIsDeletingSelected(false);
+  };
+
+  /* Flip the check on every deletable message currently on screen. */
+  const toggleSelectAllDisplayed = () => {
+    const ids = selectableDisplayedIds();
+    setSelectedMessageIds(allDisplayedSelected() ? [] : ids);
+  };
+
+  /* What "Select all" covers: every deletable message in the rendered slice. */
+  const selectableDisplayedIds = () => displayedMessages.filter(canDeleteMessage).map((m) => m.id);
+  const allDisplayedSelected = () => {
+    const ids = selectableDisplayedIds();
+    return ids.length > 0 && ids.every((id) => selectedMessageIds.includes(id));
+  };
+
+  const toggleMessageSelection = (msg: ChatMessage) => {
+    if (!canDeleteMessage(msg)) return;
+    setSelectedMessageIds((prev) =>
+      prev.includes(msg.id) ? prev.filter((id) => id !== msg.id) : [...prev, msg.id]
+    );
+  };
+
+  /* Soft-delete every selected message in one atomic update (same fields as
+     deleting a single message: deleted: true + deletedAt). Selections can
+     include older messages above the visible window, so the lookup checks
+     every downloaded message, not only the rendered slice. */
+  const handleDeleteSelectedMessages = async () => {
+    if (!currentUser || isDeletingSelected) return;
+    const ids = selectedMessageIds.filter((id) => {
+      const msg = rawMessages.find((m) => m.id === id);
+      return !!msg && !msg.deleted && canDeleteMessage(msg);
+    });
+    if (ids.length === 0) {
+      exitSelectionMode();
+      return;
+    }
+
+    setIsDeletingSelected(true);
+    try {
+      const now = Date.now();
+      const updates: Record<string, unknown> = {};
+      ids.forEach((id, index) => {
+        updates[`messages/${id}/deleted`] = true;
+        updates[`messages/${id}/deletedAt`] = now + index;
+        if (pinnedMessage?.messageId === id) {
+          updates[`pinnedMessages/${pinScopeKey(activeChannel, currentUser)}`] = null;
+        }
+      });
+      await update(ref(database), updates);
+      if (editingMessage && ids.includes(editingMessage.id)) cancelEditing();
+      exitSelectionMode();
+    } catch (err) {
+      console.error('Error deleting selected messages:', err);
+      alert('Could not delete the selected messages. Please try again.');
+      setIsDeletingSelected(false);
     }
   };
 
@@ -1573,6 +1681,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     const row = e.currentTarget as HTMLElement;
     const touch = e.touches[0];
     if (!touch) return;
+    // In selection mode the row tap toggles the checkbox; no swipe or long press.
+    if (selectingMessages) return;
 
     swipeRef.current = {
       id: msg.id,
@@ -1666,6 +1776,9 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     if (!s) return;
 
     if (s.content && s.icon) paintSwipeRest(s.content, s.icon, true);
+
+    // While multi-selecting, the tap toggles the checkbox instead of replying
+    if (selectingMessages) return;
 
     const armed = s.horizontal && s.dx >= SWIPE_THRESHOLD;
 
@@ -1894,6 +2007,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
 
   /* Every downloaded message that belongs to the open chat */
   const channelMessages = rawMessages.filter((msg) => {
+    if (msg.deleted) return false;
     if (activeChannel === 'general') {
       return msg.receiver === 'general';
     }
@@ -2016,6 +2130,13 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     releasePaginationLock();
   }, [activeChannel]);
 
+  /* Switching chats ends multi-select so ticks never carry over to another chat. */
+  useEffect(() => {
+    setSelectingMessages(false);
+    setSelectedMessageIds([]);
+    setIsDeletingSelected(false);
+  }, [activeChannel]);
+
   /* When the reader is away from the bottom, keep an inbox-style count for
      messages that arrive below their current reading position. The initial
      snapshot and older-history pagination only establish/update the marker;
@@ -2092,6 +2213,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
   const getUnreadCount = (channelKey: string) => {
     const me = currentUser || '';
     return rawMessages.filter((msg) => {
+      if (msg.deleted) return false;
       if (msg.sender === me) return false;
       if (msg.readBy?.[me]) return false;
       if (channelKey === 'general') return msg.receiver === 'general';
@@ -2315,7 +2437,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     if (!openId || !popupPos || typeof document === 'undefined') return null;
 
     const msg = rawMessages.find((m) => m.id === openId);
-    if (!msg) return null;
+    if (!msg || msg.deleted) return null;
 
     const isSelf = msg.sender === currentUser;
     const me = currentUser || '';
@@ -2469,6 +2591,15 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-bold text-red-400 hover:bg-red-500/10"
               >
                 <Trash2 className="h-3.5 w-3.5" /> Delete
+              </button>
+            )}
+
+            {(isSelf || isCurrentFounder) && (
+              <button
+                onClick={() => enterSelectionMode(msg)}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-bold text-slate-200 hover:bg-slate-700/70"
+              >
+                <ListChecks className="h-3.5 w-3.5 text-emerald-400" /> Select
               </button>
             )}
           </div>
@@ -2671,6 +2802,11 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       {action}
     </div>
   );
+
+  /* FOUNDER SECRET REVIEWER (808): its own page, replacing the chat UI. */
+  if (showDeletedReviewer && isCurrentFounder) {
+    return <DeletedMessagesReviewer userProfiles={userProfiles} onBack={() => setShowDeletedReviewer(false)} />;
+  }
 
   return (
     <div className={`secret-chat chat-liquid${heartThemeClass} fixed inset-0 z-50 flex h-[100dvh] min-h-[100dvh] overflow-hidden bg-[#0b141a] pt-[env(safe-area-inset-top)] font-sans text-slate-100`}>
@@ -3007,8 +3143,48 @@ export default function SecretChat({ onClose }: SecretChatProps) {
           </div>
         </header>
 
+        {/* MULTI-SELECT ACTION BAR (replaces the pin banner while selecting) */}
+        {selectingMessages && (
+          <div className="flex flex-wrap items-center gap-2 border-b border-emerald-500/30 bg-[#18252d] px-3 py-2 text-xs text-slate-200 sm:px-4">
+            <button
+              type="button"
+              onClick={exitSelectionMode}
+              aria-label="Cancel selection"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-slate-300 transition-colors hover:bg-slate-700 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <span className="font-bold text-emerald-400">
+              {selectedMessageIds.length} selected
+            </span>
+            <button
+              type="button"
+              onClick={toggleSelectAllDisplayed}
+              className="rounded-lg border border-slate-700 bg-[#1f2c34] px-2.5 py-1.5 text-[11px] font-bold text-slate-200 transition-colors hover:bg-slate-700 hover:text-white"
+            >
+              {allDisplayedSelected() ? 'Clear all' : 'Select all'}
+            </button>
+            <button
+              type="button"
+              disabled={selectedMessageIds.length === 0 || isDeletingSelected}
+              onClick={() => void handleDeleteSelectedMessages()}
+              className="ml-auto flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-[11px] font-bold text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isDeletingSelected ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Deleting…
+                </>
+              ) : (
+                <>
+                  <Trash2 className="h-3.5 w-3.5" /> Delete selected
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
         {/* PINNED MESSAGE HEADER BANNER */}
-        {pinnedMessage && (
+        {!selectingMessages && pinnedMessage && (
           <div
             onClick={() => {
               const el = document.getElementById(`msg-${pinnedMessage.messageId}`);
@@ -3076,6 +3252,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             displayedMessages.map((msg, idx) => {
               const isSelf = msg.sender === currentUser;
               const isBeingEdited = editingMessage?.id === msg.id;
+              const isMessageSelected = selectedMessageIds.includes(msg.id);
 
               const readUsers = Object.keys(msg.readBy || {}).filter((u) => u !== msg.sender);
               const isRead = readUsers.length > 0;
@@ -3102,13 +3279,35 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                   <div
                     id={`msg-${msg.id}`}
                     data-msg-row
+                    onClick={selectingMessages ? () => toggleMessageSelection(msg) : undefined}
                     onTouchStart={(e) => handleTouchStart(e, msg)}
                     onTouchMove={handleTouchMove}
                     onTouchEnd={(e) => handleTouchEnd(e, msg)}
                     onTouchCancel={handleTouchCancel}
                     style={{ touchAction: 'pan-y' }}
-                    className={`relative group ${isSequence ? 'mt-1' : 'mt-3'}`}
+                    className={`relative group ${isSequence ? 'mt-1' : 'mt-3'} ${
+                      selectingMessages
+                        ? canDeleteMessage(msg)
+                          ? 'cursor-pointer rounded-xl px-1 -mx-1 transition-colors ' +
+                            (isMessageSelected ? 'bg-emerald-500/15 ring-1 ring-emerald-500/50' : 'hover:bg-slate-800/50')
+                          : 'opacity-50'
+                        : ''
+                    }`}
                   >
+                    {selectingMessages && (
+                      <span
+                        aria-hidden="true"
+                        className={`absolute left-1.5 top-1.5 z-20 flex h-6 w-6 items-center justify-center rounded-full border-2 shadow-md transition-colors ${
+                          isMessageSelected
+                            ? 'border-emerald-400 bg-emerald-500 text-white'
+                            : canDeleteMessage(msg)
+                            ? 'border-slate-400 bg-slate-900/90 text-transparent'
+                            : 'border-slate-700 bg-slate-900/70 text-transparent opacity-60'
+                        }`}
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </span>
+                    )}
                     {/* Reply affordance revealed while swiping right */}
                     <div
                       data-swipe-icon
@@ -3120,7 +3319,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
 
                     <div
                       data-swipe-content
-                      className={`relative z-10 flex w-full flex-col ${isSelf ? 'items-end' : 'items-start'}`}
+                      className={`relative z-10 flex w-full flex-col ${isSelf ? 'items-end' : 'items-start'} ${selectingMessages ? 'pl-8' : ''}`}
                     >
                     {/* Actions live in the gutter: left of your own bubble, right of everyone else's */}
                     <div
@@ -3128,12 +3327,14 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                         isSelf ? 'justify-end' : 'justify-start'
                       }`}
                     >
-                    {isSelf && renderMessageActions(msg)}
+                    {isSelf && !selectingMessages && renderMessageActions(msg)}
 
                     <div
-                      onDoubleClick={() => toggleReaction(msg, DOUBLE_TAP_REACTION)}
-                      title="Double tap to react ❤️"
-                      className={`chat-bubble relative max-w-[calc(100%-5rem)] rounded-2xl px-3.5 py-2 text-sm shadow-sm ${msg.imageUrl ? 'sm:max-w-[76%]' : 'sm:max-w-[62%]'} ${
+                      onDoubleClick={() => {
+                        if (!selectingMessages) toggleReaction(msg, DOUBLE_TAP_REACTION);
+                      }}
+                      title={selectingMessages ? undefined : 'Double tap to react ❤️'}
+                      className={`chat-bubble relative max-w-[calc(100%-5rem)] rounded-2xl px-3.5 py-2 text-sm shadow-sm ${selectingMessages ? 'pointer-events-none' : ''} ${msg.imageUrl ? 'sm:max-w-[76%]' : 'sm:max-w-[62%]'} ${
                         isSelf
                           ? 'chat-bubble-self text-[#e9edef] rounded-tr-none'
                           : 'chat-bubble-other text-[#e9edef] rounded-tl-none'
@@ -3206,7 +3407,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                       </div>
                     </div>
 
-                    {!isSelf && renderMessageActions(msg)}
+                    {!isSelf && !selectingMessages && renderMessageActions(msg)}
                     </div>
 
                     {/* Single "Seen" display on the last seen message only */}
@@ -3224,7 +3425,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                     {/* REACTION PILLS (Instagram style) */}
                     {reactionEntries.length > 0 && (
                       <div
-                        className={`z-10 -mt-2 flex flex-wrap items-center gap-1 px-1 ${
+                        className={`z-10 -mt-2 flex flex-wrap items-center gap-1 px-1 ${selectingMessages ? 'pointer-events-none' : ''} ${
                           isSelf ? 'justify-end' : 'justify-start'
                         }`}
                       >
@@ -4208,6 +4409,10 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             applyCurrentUser(newUsername);
           }}
           onAccountRemoved={clearSessionForRemovedAccount}
+          onOpenDeletedReviewer={() => {
+            setEditingProfile(false);
+            setShowDeletedReviewer(true);
+          }}
         />
       )}
 

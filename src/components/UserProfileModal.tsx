@@ -24,6 +24,9 @@ interface UserProfileModalProps {
   /* Called when a save discovers this account no longer exists in Firebase
      (e.g. the founder deleted it from another device). The parent signs out. */
   onAccountRemoved?: () => void;
+  /* Secret founder code typed into the bottom-right box. "808" asks the
+     parent to open the deleted-message reviewer page. */
+  onOpenDeletedReviewer?: () => void;
 }
 
 const IMGBB_API_KEY = '9e341096967527234e9d141032f6a8c5';
@@ -43,10 +46,20 @@ export default function UserProfileModal({
   onUsernameChanged,
   onUsernameWillChange,
   onAccountRemoved,
+  onOpenDeletedReviewer,
 }: UserProfileModalProps) {
   const [bio, setBio] = useState(currentProfile.bio || '');
   const [avatarUrl, setAvatarUrl] = useState(currentProfile.avatarUrl || '');
   const [secretCode, setSecretCode] = useState('');
+  /* Typing 808 in the secret box (founder accounts only) opens the deleted
+     message reviewer page, which replaces the chat. */
+  const handleSecretCodeChange = (value: string) => {
+    setSecretCode(value);
+    if (value.trim() === '808' && currentProfile.isFounder && onOpenDeletedReviewer) {
+      setSecretCode('');
+      onOpenDeletedReviewer();
+    }
+  };
   const [saving, setSaving] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
 
@@ -592,7 +605,7 @@ export default function UserProfileModal({
             <input
               type="password"
               value={secretCode}
-              onChange={(e) => setSecretCode(e.target.value)}
+              onChange={(e) => handleSecretCodeChange(e.target.value)}
               placeholder="..."
               className="w-16 rounded-md border border-slate-800/60 bg-[#162026] px-2 py-1 text-center font-mono text-[10px] text-slate-600 focus:border-slate-700 focus:text-slate-300 focus:outline-none"
             />
