@@ -528,6 +528,62 @@
 }
 
 /* --------------------------------------------------------------------------
+   5b. Hanging heart ornaments — along the top edge, swaying like baubles
+   Each ornament is anchored at the very top and swings around its string
+   attachment point with a slight back-and-forth rotation.
+   -------------------------------------------------------------------------- */
+.chat-hanging-hearts-layer {
+  position: absolute;
+  top: env(safe-area-inset-top, 0px);
+  left: 0;
+  right: 0;
+  height: 150px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 34;
+}
+
+.chat-hanging-heart {
+  position: absolute;
+  top: 0;
+  left: var(--hang-x, 50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transform-origin: 50% 0;
+  transform: translateX(-50%);
+  /* Endless gentle sway; alternate direction each half-cycle. */
+  animation: chat-hanging-sway var(--hang-sway-duration, 4.6s) ease-in-out var(--hang-delay, 0s) infinite alternate;
+  will-change: transform;
+}
+
+.chat-hanging-heart-string {
+  display: block;
+  width: 1.5px;
+  height: var(--hang-drop, 24px);
+  border-radius: 0 0 1px 1px;
+  background: linear-gradient(to bottom, rgb(246 234 215 / 0.08), rgb(246 234 215 / 0.6));
+}
+
+.chat-hanging-heart-ornament {
+  display: block;
+  width: var(--hang-size, 20px);
+  height: calc(var(--hang-size, 20px) * 30 / 24);
+  margin-top: -1px;
+  color: var(--hang-color, #ff6fa5);
+  filter: drop-shadow(0 3px 7px rgb(255 111 165 / 0.4));
+}
+
+@keyframes chat-hanging-sway {
+  from {
+    transform: translateX(-50%) rotate(calc(var(--hang-angle, 4deg) * -1));
+  }
+  to {
+    transform: translateX(-50%) rotate(var(--hang-angle, 4deg));
+  }
+}
+
+/* --------------------------------------------------------------------------
    6. Mobile + accessibility
    -------------------------------------------------------------------------- */
 @media (max-width: 767px) {
@@ -546,11 +602,26 @@
   .chat-hearts-layer {
     width: clamp(46px, 14vw, 74px);
   }
+
+  /* Half as many ornaments on phones so the top edge stays airy. */
+  .chat-hanging-heart:nth-child(even) {
+    display: none;
+  }
+
+  .chat-hanging-hearts-layer {
+    height: 120px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce), (prefers-reduced-transparency: reduce) {
   .chat-heart-day .chat-hearts-layer {
     display: none;
+  }
+
+  /* Keep the ornaments, but hang them straight and still. */
+  .chat-heart-day .chat-hanging-heart {
+    animation: none;
+    transform: translateX(-50%);
   }
 
   .secret-chat.chat-liquid.chat-heart-day .chat-sidebar,

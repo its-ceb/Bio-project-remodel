@@ -11,10 +11,10 @@ See [docs/TEST_WORKFLOW.md](docs/TEST_WORKFLOW.md) for details.
 
 ## 17th-of-the-month heart theme
 
-SecretChat switches to a pink / black / creme theme with hearts falling down the right side of the window on the **17th of every month only**. It is a separate layer:
+SecretChat switches to a pink / black / creme theme on the **17th of every month only**, with heart ornaments hanging from the top edge (gently swaying) and hearts falling down the right side of the window. It is a separate layer:
 
 - `src/lib/heartDay.ts` — `isHeartThemeDay()` (17th check, local time) and the accent palette.
 - `src/heart-theme.css` — the theme itself, scoped under `.chat-heart-day`; inert on every other day.
-- `src/components/HeartDayOverlay.tsx` — the falling hearts (decorative, hidden under reduced-motion).
+- `src/components/HeartDayOverlay.tsx` — the hanging heart ornaments and falling hearts (decorative; still and static under reduced-motion).
 
 Preview it any day by adding `?heartday=1` to the site URL (`?heartday=0` forces it off).

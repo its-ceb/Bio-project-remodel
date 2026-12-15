@@ -18,6 +18,12 @@ import { badgeBackgroundStyle, getBadgePresentation, normaliseBadgeColors, type 
 /* 17th-of-the-month heart theme (pink / black / creme). Separate stylesheet;
    inert unless the heart-day class is applied below. */
 import { useHeartThemeDay, getChatAccents, HEART_THEME_CLASS } from '@/lib/heartDay';
+import {
+  CHAT_ENTRY_CODE_PATH,
+  DEFAULT_CHAT_ENTRY_CODE,
+  fetchChatEntryCode,
+  normaliseChatEntryCode,
+} from '@/lib/chatEntryCode';
 
 interface SecretChatProps {
   onClose: () => void;
@@ -307,6 +313,15 @@ export default function SecretChat({ onClose }: SecretChatProps) {
   const [adminError, setAdminError] = useState('');
   const [deletingAccount, setDeletingAccount] = useState(false);
 
+  // Founder-only: the passcode asked for before the chat UI opens.
+  const [currentEntryCode, setCurrentEntryCode] = useState(DEFAULT_CHAT_ENTRY_CODE);
+  const [showCurrentEntryCode, setShowCurrentEntryCode] = useState(false);
+  const [entryCodeInput, setEntryCodeInput] = useState('');
+  const [entryCodeConfirm, setEntryCodeConfirm] = useState('');
+  const [entryCodeError, setEntryCodeError] = useState('');
+  const [entryCodeSaved, setEntryCodeSaved] = useState('');
+  const [savingEntryCode, setSavingEntryCode] = useState(false);
+
   // Participants sidebar state. Keep the panel mounted briefly on close so
   // the exit motion can complete instead of disappearing abruptly.
   const [showParticipants, setShowParticipants] = useState(false);
@@ -549,6 +564,25 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /* Load the live chat entry code each time Settings opens, so the founder
+     panel shows the current value and starts with clean inputs. */
+  useEffect(() => {
+    if (!showSettingsModal) return;
+
+    let cancelled = false;
+    setShowCurrentEntryCode(false);
+    setEntryCodeInput('');
+    setEntryCodeConfirm('');
+    setEntryCodeError('');
+    setEntryCodeSaved('');
+    fetchChatEntryCode().then((code) => {
+      if (!cancelled) setCurrentEntryCode(code);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [showSettingsModal]);
 
   useEffect(() => {
     if (!currentUser) return;
@@ -1386,6 +1420,38 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       setAdminError('Could not delete this account. Check your connection and try again.');
     } finally {
       setDeletingAccount(false);
+    }
+  };
+
+  const handleSaveEntryCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser || !isCurrentFounder) return;
+
+    const clean = normaliseChatEntryCode(entryCodeInput);
+    if (!clean) {
+      setEntryCodeError('The code must be exactly 4 digits (0–9).');
+      return;
+    }
+    if (clean !== entryCodeConfirm.trim()) {
+      setEntryCodeError('The two codes do not match.');
+      return;
+    }
+
+    setSavingEntryCode(true);
+    setEntryCodeError('');
+    setEntryCodeSaved('');
+
+    try {
+      await set(ref(database, CHAT_ENTRY_CODE_PATH), clean);
+      setCurrentEntryCode(clean);
+      setEntryCodeInput('');
+      setEntryCodeConfirm('');
+      setEntryCodeSaved('Entry code updated. It applies the next time the chat is unlocked.');
+    } catch (err) {
+      console.error('Error saving chat entry code:', err);
+      setEntryCodeError('Could not save the code. Check your connection and try again.');
+    } finally {
+      setSavingEntryCode(false);
     }
   };
 
@@ -3697,6 +3763,85 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             {/* FOUNDER PANEL OPTION */}
             {isCurrentFounder && (
               <div className="border-t border-slate-800 pt-5">
+                {/* SECRET CHAT ENTRY CODE (founder only) */}
+                <form onSubmit={handleSaveEntryCode} className="mb-4 rounded-xl border border-slate-800 bg-[#111b21] p-3.5">
+                  <span className="mb-2 flex items-center gap-1.5 text-xs font-bold text-slate-300 uppercase tracking-wider">
+                    <Lock className="h-3.5 w-3.5 text-emerald-400" />
+                    Secret chat entry code
+                  </span>
+                  <p className="mb-3 text-[11px] leading-relaxed text-slate-400">
+                    The 4-digit code asked for before the chat opens (tap the © line 3 times).
+                  </p>
+
+                  <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-slate-700 bg-[#1f2c34] px-3 py-2 text-xs text-slate-300">
+                    <span>
+                      Current code:{' '}
+                      <span className="font-mono font-bold tracking-[0.25em] text-emerald-300">
+                        {showCurrentEntryCode ? currentEntryCode : '••••'}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowCurrentEntryCode((visible) => !visible)}
+                      aria-label={showCurrentEntryCode ? 'Hide current code' : 'Show current code'}
+                      className="rounded-md p-1 text-slate-400 hover:bg-slate-700 hover:text-white transition-colors"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={entryCodeInput}
+                    onChange={(e) => {
+                      setEntryCodeInput(e.target.value);
+                      setEntryCodeError('');
+                      setEntryCodeSaved('');
+                    }}
+                    placeholder="New 4-digit code"
+                    aria-label="New 4-digit entry code"
+                    autoComplete="off"
+                    className="mb-2 w-full rounded-lg border border-slate-700 bg-[#1f2c34] px-3 py-2 text-sm tracking-[0.3em] text-white placeholder-slate-500 placeholder:tracking-normal focus:border-emerald-500 focus:outline-none"
+                  />
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={entryCodeConfirm}
+                    onChange={(e) => {
+                      setEntryCodeConfirm(e.target.value);
+                      setEntryCodeError('');
+                      setEntryCodeSaved('');
+                    }}
+                    placeholder="Confirm new code"
+                    aria-label="Confirm new entry code"
+                    autoComplete="off"
+                    className="mb-2.5 w-full rounded-lg border border-slate-700 bg-[#1f2c34] px-3 py-2 text-sm tracking-[0.3em] text-white placeholder-slate-500 placeholder:tracking-normal focus:border-emerald-500 focus:outline-none"
+                  />
+
+                  {entryCodeError && (
+                    <p role="alert" className="mb-2 rounded-lg border border-red-500/20 bg-red-500/10 p-2 text-[11px] text-red-300">
+                      {entryCodeError}
+                    </p>
+                  )}
+                  {entryCodeSaved && (
+                    <p role="status" className="mb-2 rounded-lg border border-emerald-500/20 bg-emerald-500/10 p-2 text-[11px] text-emerald-300">
+                      {entryCodeSaved}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={savingEntryCode || entryCodeInput.trim().length === 0 || entryCodeConfirm.trim().length === 0}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#00a884] px-3 py-2.5 text-xs font-bold text-white transition-colors hover:bg-[#008f70] disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {savingEntryCode ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+                    {savingEntryCode ? 'Saving…' : 'Save new entry code'}
+                  </button>
+                </form>
+
                 <button
                   onClick={() => {
                     setShowSettingsModal(false);
