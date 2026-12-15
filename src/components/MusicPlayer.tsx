@@ -423,7 +423,7 @@ export default function MusicPlayer() {
     <div className="chat-music-player shrink-0 border-b border-slate-800 bg-[#111b21] px-3 py-2.5">
       <div className="mb-2 flex items-center gap-2">
         <Music className="h-3.5 w-3.5 text-emerald-400" />
-        <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-300">Heart day music</span>
+        <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-300">Music player</span>
       </div>
 
       <div ref={anchorRef} className="relative">

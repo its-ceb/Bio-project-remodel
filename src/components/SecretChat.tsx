@@ -15,6 +15,7 @@ import KlipyGifPicker from './KlipyGifPicker';
 import MessageLinkContent from './ChatLinkPreview';
 import HeartDayOverlay from './HeartDayOverlay';
 import MusicPlayer from './MusicPlayer';
+import DeletedMessagesReviewer from './DeletedMessagesReviewer';
 import { badgeBackgroundStyle, getBadgePresentation, normaliseBadgeColors, type UserProfileData } from '@/lib/badges';
 /* 17th-of-the-month heart theme (pink / black / creme). Separate stylesheet;
    inert unless the heart-day class is applied below. */
@@ -56,6 +57,10 @@ interface ChatMessage {
   editedAt?: number;
   // emoji -> { username: true }
   reactions?: Record<string, Record<string, boolean>>;
+  /* Soft delete: the message stays in the database (so the founder's
+     secret reviewer can inspect it) but is hidden from normal chat views. */
+  deleted?: boolean;
+  deletedAt?: number;
 }
 
 interface GroupChat {
@@ -308,6 +313,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showGrantBadgeModal, setShowGrantBadgeModal] = useState(false);
   const [showAdministrationModal, setShowAdministrationModal] = useState(false);
+  // Founder-only deleted-message reviewer (opened by typing 808 in the profile secret box).
+  const [showDeletedReviewer, setShowDeletedReviewer] = useState(false);
   const [adminSearch, setAdminSearch] = useState('');
   const [adminTargetUser, setAdminTargetUser] = useState('');
   const [adminConfirmUsername, setAdminConfirmUsername] = useState('');
@@ -1061,6 +1068,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
           edited: value.edited || false,
           editedAt: value.editedAt || 0,
           reactions: value.reactions || {},
+          deleted: value.deleted === true,
+          deletedAt: value.deletedAt || 0,
         }));
 
         setRawMessages(loaded);
@@ -1074,6 +1083,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
 
         const dmUsers = new Set<string>();
         loaded.forEach((msg) => {
+          if (msg.deleted) return;
           if (msg.receiver === 'general' || isGroupKey(msg.receiver)) return;
           if (msg.sender === currentUser) dmUsers.add(msg.receiver);
           if (msg.receiver === currentUser) dmUsers.add(msg.sender);
@@ -1081,6 +1091,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
         setMessagePartners(Array.from(dmUsers));
 
         loaded.forEach((msg) => {
+          if (msg.deleted) return;
           const isRelevantChannel =
             (msg.receiver === 'general' && activeChannel === 'general') ||
             (isGroupKey(activeChannel) && msg.receiver === activeChannel) ||
@@ -1190,6 +1201,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             time: new Date(timestamp + index).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             timestamp: timestamp + index,
             readBy: { [currentUser]: true },
+            deleted: false,
             ...(index === 0 && sanitizedReplyTo ? { replyTo: sanitizedReplyTo } : {}),
           }))
         : [{
@@ -1199,6 +1211,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             time: new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             timestamp,
             readBy: { [currentUser]: true },
+            deleted: false,
             ...(sanitizedReplyTo ? { replyTo: sanitizedReplyTo } : {}),
           }];
 
@@ -1281,15 +1294,24 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     }
   };
 
+  /* Deleting a message is a SOFT delete: the record stays in
+     `messages/{id}` with `deleted: true` (and a `deletedAt` timestamp) so the
+     founder can review it in the secret deleted-chat reviewer, while every
+     normal chat view skips `deleted === true` records. Only the founder's
+     reviewer removes the row for good. */
   const handleDeleteMessage = async (msgId: string) => {
     try {
-      const updates: Record<string, null> = { [`messages/${msgId}`]: null };
+      const updates: Record<string, unknown> = {
+        [`messages/${msgId}/deleted`]: true,
+        [`messages/${msgId}/deletedAt`]: Date.now(),
+      };
       if (currentUser && pinnedMessage?.messageId === msgId) {
         updates[`pinnedMessages/${pinScopeKey(activeChannel, currentUser)}`] = null;
       }
       await update(ref(database), updates);
       if (editingMessage?.id === msgId) cancelEditing();
       setActiveMessageMenuId(null);
+      setActiveReactionPickerId(null);
     } catch (err) {
       console.error('Error deleting message:', err);
     }
@@ -1894,6 +1916,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
 
   /* Every downloaded message that belongs to the open chat */
   const channelMessages = rawMessages.filter((msg) => {
+    if (msg.deleted) return false;
     if (activeChannel === 'general') {
       return msg.receiver === 'general';
     }
@@ -2092,6 +2115,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
   const getUnreadCount = (channelKey: string) => {
     const me = currentUser || '';
     return rawMessages.filter((msg) => {
+      if (msg.deleted) return false;
       if (msg.sender === me) return false;
       if (msg.readBy?.[me]) return false;
       if (channelKey === 'general') return msg.receiver === 'general';
@@ -2315,7 +2339,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     if (!openId || !popupPos || typeof document === 'undefined') return null;
 
     const msg = rawMessages.find((m) => m.id === openId);
-    if (!msg) return null;
+    if (!msg || msg.deleted) return null;
 
     const isSelf = msg.sender === currentUser;
     const me = currentUser || '';
@@ -2671,6 +2695,11 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       {action}
     </div>
   );
+
+  /* FOUNDER SECRET REVIEWER (808): its own page, replacing the chat UI. */
+  if (showDeletedReviewer && isCurrentFounder) {
+    return <DeletedMessagesReviewer userProfiles={userProfiles} onBack={() => setShowDeletedReviewer(false)} />;
+  }
 
   return (
     <div className={`secret-chat chat-liquid${heartThemeClass} fixed inset-0 z-50 flex h-[100dvh] min-h-[100dvh] overflow-hidden bg-[#0b141a] pt-[env(safe-area-inset-top)] font-sans text-slate-100`}>
@@ -4208,6 +4237,10 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             applyCurrentUser(newUsername);
           }}
           onAccountRemoved={clearSessionForRemovedAccount}
+          onOpenDeletedReviewer={() => {
+            setEditingProfile(false);
+            setShowDeletedReviewer(true);
+          }}
         />
       )}
 

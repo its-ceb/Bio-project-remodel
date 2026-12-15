@@ -1,0 +1,324 @@
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, CalendarClock, CornerDownRight, Loader2, MessageSquareOff, ShieldAlert, Trash2 } from 'lucide-react';
+import { database } from '@/lib/firebase';
+import { get, onValue, ref, remove } from 'firebase/database';
+import { badgeBackgroundStyle, getBadgePresentation, type UserProfileData } from '@/lib/badges';
+
+/* ------------------------------------------------------------------------ */
+/* FOUNDER SECRET REVIEWER — soft-deleted messages                           */
+/*                                                                           */
+/* Opened by typing 808 in the secret box at the bottom of Edit Profile     */
+/* (founder accounts only). Replaces the chat UI entirely (its own page,     */
+/* never overlapping the chat), with a Back button top-left and a scrollable */
+/* list of Discord-thread-style cards:                                      */
+/*   sender (with avatar) → recipient → message → date & time               */
+/* Only records with `deleted: true` in `messages/` are listed. Each card   */
+/* has a Delete button that permanently removes the record from the         */
+/* Realtime Database (and clears any pin pointing at it).                    */
+/* ------------------------------------------------------------------------ */
+
+interface DeletedMessageRecord {
+  id: string;
+  sender: string;
+  receiver: string;
+  text: string;
+  imageUrl?: string;
+  time: string;
+  timestamp: number;
+  deletedAt: number;
+}
+
+interface DeletedMessagesReviewerProps {
+  userProfiles: Record<string, UserProfileData>;
+  onBack: () => void;
+}
+
+const GROUP_PREFIX = 'gc_';
+
+function recipientLabel(receiver: string, groupNames: Record<string, string>): string {
+  if (receiver === 'general') return '#general-chat';
+  if (receiver.startsWith(GROUP_PREFIX)) {
+    return groupNames[receiver.slice(GROUP_PREFIX.length)] || 'Group chat';
+  }
+  return `@${receiver}`;
+}
+
+function formatDateTime(timestamp: number, fallbackTime: string): string {
+  if (Number.isFinite(timestamp) && timestamp > 0) {
+    return new Date(timestamp).toLocaleString([], {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+  return fallbackTime || 'Unknown time';
+}
+
+export default function DeletedMessagesReviewer({ userProfiles, onBack }: DeletedMessagesReviewerProps) {
+  const [messages, setMessages] = useState<DeletedMessageRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [groupNames, setGroupNames] = useState<Record<string, string>>({});
+
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState('');
+
+  /* Group names (so group receivers show their real name instead of gc_…). */
+  useEffect(() => {
+    let cancelled = false;
+    get(ref(database, 'groups'))
+      .then((snapshot) => {
+        if (cancelled) return;
+        const raw = snapshot.val() as Record<string, { name?: string }> | null;
+        const next: Record<string, string> = {};
+        if (raw) {
+          Object.entries(raw).forEach(([id, group]) => {
+            if (group && typeof group.name === 'string') next[id] = group.name;
+          });
+        }
+        setGroupNames(next);
+      })
+      .catch(() => {
+        /* Names are a nice-to-have; keep the generic label if this fails. */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  /* Live subscription: only `deleted === true` records, newest deletion first. */
+  useEffect(() => {
+    const unsubscribe = onValue(
+      ref(database, 'messages'),
+      (snapshot) => {
+        const data = snapshot.val() as Record<string, Record<string, unknown>> | null;
+        const next: DeletedMessageRecord[] = [];
+        if (data) {
+          Object.entries(data).forEach(([id, value]) => {
+            if (!value || value.deleted !== true) return;
+            next.push({
+              id,
+              sender: typeof value.sender === 'string' ? value.sender : '',
+              receiver: typeof value.receiver === 'string' ? value.receiver : 'general',
+              text: typeof value.text === 'string' ? value.text : '',
+              ...(typeof value.imageUrl === 'string' && value.imageUrl ? { imageUrl: value.imageUrl } : {}),
+              time: typeof value.time === 'string' ? value.time : '',
+              timestamp: typeof value.timestamp === 'number' ? value.timestamp : 0,
+              deletedAt: typeof value.deletedAt === 'number' ? value.deletedAt : 0,
+            });
+          });
+        }
+        next.sort((a, b) => (b.deletedAt || b.timestamp) - (a.deletedAt || a.timestamp));
+        setMessages(next);
+        setLoading(false);
+        setLoadError('');
+      },
+      (error) => {
+        console.error('Could not load deleted messages:', error);
+        setLoadError('Could not load deleted messages. Check your connection and try again.');
+        setLoading(false);
+      }
+    );
+
+    return () => unsubscribe();
+  }, []);
+
+  /* Auto-revert the "Confirm delete?" state after a few seconds. */
+  useEffect(() => {
+    if (!confirmingId) return;
+    const timer = window.setTimeout(() => setConfirmingId(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmingId]);
+
+  const handlePermanentDelete = async (messageId: string) => {
+    if (deletingId) return;
+    setDeletingId(messageId);
+    setActionError('');
+
+    try {
+      await remove(ref(database, `messages/${messageId}`));
+
+      // Clear any pinned-message record that pointed at this message.
+      try {
+        const pinsSnapshot = await get(ref(database, 'pinnedMessages'));
+        const pins = pinsSnapshot.val() as Record<string, { messageId?: string }> | null;
+        if (pins) {
+          for (const [scope, pin] of Object.entries(pins)) {
+            if (pin && pin.messageId === messageId) {
+              await remove(ref(database, `pinnedMessages/${scope}`));
+            }
+          }
+        }
+      } catch (pinError) {
+        console.error('Could not clear pins for the deleted message:', pinError);
+      }
+    } catch (err) {
+      console.error('Error permanently deleting message:', err);
+      setActionError('Could not delete this message. Check your connection and try again.');
+    } finally {
+      setDeletingId(null);
+      setConfirmingId(null);
+    }
+  };
+
+  const total = messages.length;
+  const subtitle = useMemo(
+    () => `${total} deleted message${total === 1 ? '' : 's'}`,
+    [total]
+  );
+
+  return (
+    <div className="fixed inset-0 z-[10000] flex flex-col bg-[#0b141a] font-sans text-slate-100">
+      {/* STICKY TOP BAR with the Back button on the left */}
+      <header className="flex shrink-0 items-center gap-3 border-b border-slate-800 bg-[#111b21] px-3 py-3 sm:px-5">
+        <button
+          type="button"
+          onClick={onBack}
+          aria-label="Go back to the chat"
+          className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-[#1f2c34] px-3 py-2 text-xs font-bold text-slate-200 transition-colors hover:bg-slate-700 hover:text-white"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Back
+        </button>
+        <div className="min-w-0">
+          <h1 className="truncate text-sm font-bold text-white">Deleted messages</h1>
+          <p className="truncate text-[11px] text-slate-400">{subtitle}</p>
+        </div>
+        <span className="ml-auto hidden items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-600/10 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-amber-300 sm:inline-flex">
+          <ShieldAlert className="h-3 w-3" /> Founder only
+        </span>
+      </header>
+
+      {/* SCROLLABLE LIST */}
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4 sm:px-5">
+        <div className="mx-auto w-full max-w-3xl space-y-4 pb-10">
+          {actionError && (
+            <p role="alert" className="rounded-xl border border-red-500/25 bg-red-500/10 px-4 py-3 text-xs text-red-300">
+              {actionError}
+            </p>
+          )}
+
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 py-16 text-sm text-slate-400">
+              <Loader2 className="h-4 w-4 animate-spin" /> Loading deleted messages…
+            </div>
+          ) : loadError ? (
+            <p className="py-16 text-center text-sm text-slate-400">{loadError}</p>
+          ) : messages.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-2 py-20 text-center text-slate-500">
+              <MessageSquareOff className="h-10 w-10 opacity-40" />
+              <p className="text-sm">No deleted messages.</p>
+              <p className="text-xs text-slate-600">Messages deleted with the Delete button will appear here.</p>
+            </div>
+          ) : (
+            messages.map((msg) => {
+              const profile = userProfiles[msg.sender];
+              const badge = getBadgePresentation(profile);
+              const initial = (msg.sender || '?').slice(0, 2).toUpperCase();
+              const isConfirming = confirmingId === msg.id;
+              const isDeleting = deletingId === msg.id;
+
+              return (
+                <article
+                  key={msg.id}
+                  className="rounded-2xl border border-slate-700/70 bg-[#1f2c34] p-4 shadow-lg shadow-black/20 sm:p-5"
+                >
+                  {/* Sender + avatar, delete button on the right */}
+                  <div className="flex items-start gap-3">
+                    {profile?.avatarUrl ? (
+                      <img
+                        src={profile.avatarUrl}
+                        alt={msg.sender || 'Unknown user'}
+                        className="h-10 w-10 shrink-0 rounded-full object-cover ring-2 ring-slate-700"
+                      />
+                    ) : (
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-xs font-bold text-white ring-2 ring-slate-700">
+                        {initial}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-sm font-bold text-white">{msg.sender || 'Unknown user'}</span>
+                        {badge && (
+                          <span
+                            style={badgeBackgroundStyle(badge.colors)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-white/25 px-1.5 py-0.5 font-mono text-[9px] font-black uppercase tracking-wider text-white"
+                          >
+                            <span>{badge.emoji}</span>
+                            <span>{badge.text}</span>
+                          </span>
+                        )}
+                      </div>
+                      {/* To whom the message was sent */}
+                      <p className="mt-0.5 flex items-center gap-1 text-[11px] font-semibold text-slate-400">
+                        <CornerDownRight className="h-3 w-3 shrink-0" />
+                        to <span className="text-emerald-300">{recipientLabel(msg.receiver, groupNames)}</span>
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isDeleting) return;
+                        if (isConfirming) void handlePermanentDelete(msg.id);
+                        else setConfirmingId(msg.id);
+                      }}
+                      disabled={isDeleting}
+                      className={`shrink-0 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors ${
+                        isConfirming
+                          ? 'border-red-500 bg-red-600 text-white hover:bg-red-500'
+                          : 'border-red-500/30 bg-red-500/10 text-red-300 hover:bg-red-600 hover:text-white'
+                      } disabled:cursor-not-allowed disabled:opacity-60`}
+                    >
+                      {isDeleting ? (
+                        <span className="flex items-center gap-1.5">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Deleting…
+                        </span>
+                      ) : (
+                        <span className="flex items-center gap-1.5">
+                          <Trash2 className="h-3.5 w-3.5" />
+                          {isConfirming ? 'Confirm delete?' : 'Delete'}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Message content in its own inset frame */}
+                  <div className="mt-3 rounded-xl border border-slate-700/60 bg-[#111b21] px-3.5 py-3">
+                    {msg.text ? (
+                      <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-100">
+                        {msg.text}
+                      </p>
+                    ) : !msg.imageUrl ? (
+                      <p className="text-xs italic text-slate-500">(no text)</p>
+                    ) : null}
+                    {msg.imageUrl && (
+                      <img
+                        src={msg.imageUrl}
+                        alt="Message attachment"
+                        loading="lazy"
+                        className="mt-2 max-h-60 rounded-lg border border-slate-700 object-contain"
+                      />
+                    )}
+                  </div>
+
+                  {/* Date and time */}
+                  <p className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
+                    <CalendarClock className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                    <span>{formatDateTime(msg.timestamp, msg.time)}</span>
+                    {msg.deletedAt > 0 && (
+                      <span className="text-slate-500">· deleted {formatDateTime(msg.deletedAt, '')}</span>
+                    )}
+                  </p>
+                </article>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

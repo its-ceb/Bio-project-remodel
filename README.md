@@ -19,3 +19,8 @@ SecretChat switches to a pink / black / creme theme on the **17th of every month
 - `src/components/MusicPlayer.tsx` + `src/lib/music.ts` — sidebar YouTube music search/player shown above Channels on the day (searches via the Cloudflare Worker `music` action, with public Invidious/Piped mirrors as a keyless fallback; plays audio through YouTube's IFrame Player API).
 
 Preview it any day by adding `?heartday=1` to the site URL (`?heartday=0` forces it off).
+
+## Message deletion (soft delete + founder reviewer)
+
+- Deleting a message (your own, or any message as the founder) no longer removes it from Firebase. The record stays under `messages/{id}` with `deleted: true` and a `deletedAt` timestamp, and every normal chat view skips records where `deleted === true` (message list, unread counts, DM list, read receipts, popups). New messages are written with `deleted: false`.
+- Founder-only: typing `808` into the secret box at the bottom of **Edit Profile** replaces the chat with the **Deleted messages** page (`src/components/DeletedMessagesReviewer.tsx`) — a separate full-screen page with a **Back** button top-left and a scrollable list of framed cards showing, top to bottom: sender with avatar, `to @recipient`, the message text, and the date & time. Only `deleted: true` messages are listed. Each card's **Delete** button permanently removes that record from the Realtime Database (and clears any pin pointing at it).
