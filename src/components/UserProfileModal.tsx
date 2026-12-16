@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import {
-  X, User, Upload, Loader2, AtSign, KeyRound, ShieldCheck, ShieldAlert, Eye, EyeOff, AlertTriangle
+  X, User, Upload, Loader2, AtSign, KeyRound, ShieldCheck, ShieldAlert, Eye, EyeOff, AlertTriangle, Lock
 } from 'lucide-react';
 import { database } from '@/lib/firebase';
 import { ref, update, get } from 'firebase/database';
 import { badgeBackgroundStyle, getBadgePresentation, type UserProfileData } from '@/lib/badges';
+import { USERNAME_PATTERN, renameAccount } from '@/lib/accountRename';
 
 export type { UserProfileData } from '@/lib/badges';
 
@@ -31,9 +32,6 @@ interface UserProfileModalProps {
 
 const IMGBB_API_KEY = '9e341096967527234e9d141032f6a8c5';
 
-/* Realtime Database keys cannot contain . # $ [ ] / — these are the safe
-   characters we let a username use. */
-const USERNAME_PATTERN = /^[A-Za-z0-9_-]{3,20}$/;
 const MIN_PASSWORD_LENGTH = 4;
 
 type UsernameStatus = 'idle' | 'invalid' | 'checking' | 'available' | 'taken';
@@ -72,8 +70,14 @@ export default function UserProfileModal({
   const [accountError, setAccountError] = useState('');
   const [usernameStatus, setUsernameStatus] = useState<UsernameStatus>('idle');
 
+  /* Usernames are locked for everyone except the founder, who can rename
+     their own account here (other accounts are renamed from the founder's
+     Administration panel). The secret founder code also unlocks it. */
+  const isFounderAccount = currentProfile.isFounder === true || secretCode.trim() === '777-founder';
+  const canChangeUsername = isFounderAccount;
+
   const trimmedUsername = newUsername.trim();
-  const usernameChanged = trimmedUsername !== username;
+  const usernameChanged = canChangeUsername && trimmedUsername !== username;
   const wantsNewPassword = newPassword.length > 0;
   // a username or password change must be authorised with the current password
   const needsCurrentPassword = usernameChanged || wantsNewPassword;
@@ -137,88 +141,15 @@ export default function UserProfileModal({
     setAvatarUrl('');
   };
 
-  /* ------------------------------------------------------------------ */
-  /* ACCOUNT RENAME                                                     */
-  /* A username is baked into a lot of paths, so a rename writes one     */
-  /* single multi-path update that moves every reference at once —       */
-  /* profile, password, messages, read receipts, reactions, replies,     */
-  /* group memberships and presence. Nothing is left pointing at the     */
-  /* old name.                                                           */
-  /* ------------------------------------------------------------------ */
-  const migrateAccount = async (
-    from: string,
-    to: string,
-    password: string,
-    profile: UserProfileData
-  ) => {
-    const updates: Record<string, unknown> = {};
-
-    updates[`users/${to}`] = { password, profile };
-    updates[`users/${from}`] = null;
-    updates[`presence/${from}`] = null;
-    updates[`presence/${to}`] = true;
-
-    // messages: sender, receiver, read receipts, reactions and reply quotes
-    const messagesSnap = await get(ref(database, 'messages'));
-    if (messagesSnap.exists()) {
-      const messages = messagesSnap.val() as Record<string, any>;
-      Object.entries(messages).forEach(([id, msg]) => {
-        if (!msg) return;
-
-        if (msg.sender === from) updates[`messages/${id}/sender`] = to;
-        if (msg.receiver === from) updates[`messages/${id}/receiver`] = to;
-
-        if (msg.readBy && msg.readBy[from]) {
-          updates[`messages/${id}/readBy/${from}`] = null;
-          updates[`messages/${id}/readBy/${to}`] = true;
-        }
-
-        if (msg.reactions) {
-          Object.entries(msg.reactions as Record<string, any>).forEach(([emoji, users]) => {
-            if (users && users[from]) {
-              updates[`messages/${id}/reactions/${emoji}/${from}`] = null;
-              updates[`messages/${id}/reactions/${emoji}/${to}`] = true;
-            }
-          });
-        }
-
-        if (msg.replyTo && msg.replyTo.sender === from) {
-          updates[`messages/${id}/replyTo/sender`] = to;
-        }
-      });
-    }
-
-    // group memberships + group creator
-    const groupsSnap = await get(ref(database, 'groups'));
-    if (groupsSnap.exists()) {
-      const groups = groupsSnap.val() as Record<string, any>;
-      Object.entries(groups).forEach(([id, group]) => {
-        if (!group) return;
-        if (group.members && group.members[from]) {
-          updates[`groups/${id}/members/${from}`] = null;
-          updates[`groups/${id}/members/${to}`] = true;
-        }
-        if (group.createdBy === from) updates[`groups/${id}/createdBy`] = to;
-      });
-    }
-
-    // drop any stale "typing" flag left under the old name
-    const typingSnap = await get(ref(database, 'typing'));
-    if (typingSnap.exists()) {
-      const typing = typingSnap.val() as Record<string, any>;
-      Object.entries(typing).forEach(([channel, users]) => {
-        if (users && users[from]) updates[`typing/${channel}/${from}`] = null;
-      });
-    }
-
-    await update(ref(database), updates);
-  };
-
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setAccountError('');
 
     /* ---------------- validate the account changes ---------------- */
+    if (usernameChanged && !canChangeUsername) {
+      setAccountError('Only the founder can change a username.');
+      return;
+    }
     if (usernameChanged) {
       if (!USERNAME_PATTERN.test(trimmedUsername)) {
         setAccountError('Usernames can use letters, numbers, "_" and "-" (3–20 characters).');
@@ -306,7 +237,15 @@ export default function UserProfileModal({
       /* ---------------- write ---------------- */
       if (usernameChanged) {
         onUsernameWillChange?.(username, trimmedUsername);
-        await migrateAccount(username, trimmedUsername, finalPassword, updatePayload);
+        try {
+          await renameAccount(username, trimmedUsername, {
+            password: finalPassword,
+            profile: updatePayload,
+          });
+        } catch (renameErr) {
+          onUsernameWillChange?.(username, username);
+          throw renameErr;
+        }
       } else {
         await update(ref(database, `users/${username}/profile`), updatePayload);
         if (wantsNewPassword) {
@@ -328,7 +267,11 @@ export default function UserProfileModal({
       onClose();
     } catch (err) {
       console.error('Error updating profile:', err);
-      setAccountError('Something went wrong while saving. Please check your connection and try again.');
+      setAccountError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Something went wrong while saving. Please check your connection and try again.'
+      );
     } finally {
       setSaving(false);
     }
@@ -503,23 +446,47 @@ export default function UserProfileModal({
               </button>
             </div>
 
-            {/* USERNAME */}
+            {/* USERNAME — locked for everyone except the founder */}
             <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1">Username</label>
-              <input
-                type="text"
-                value={newUsername}
-                onChange={(e) => setNewUsername(e.target.value)}
-                maxLength={20}
-                spellCheck={false}
-                autoComplete="off"
-                className="w-full rounded-xl border border-slate-700 bg-[#2a3942] px-3.5 py-2.5 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
-              />
-              {usernameHint()}
-              {usernameChanged && usernameStatus === 'available' && (
-                <p className="mt-1 text-[10px] text-slate-500">
-                  Your chats, groups, reactions and read receipts move with you.
-                </p>
+              <label className="flex items-center justify-between text-xs font-semibold text-slate-300 mb-1">
+                <span>Username</span>
+                {!canChangeUsername && (
+                  <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    <Lock className="h-3 w-3" /> Locked
+                  </span>
+                )}
+              </label>
+              {canChangeUsername ? (
+                <>
+                  <input
+                    type="text"
+                    value={newUsername}
+                    onChange={(e) => setNewUsername(e.target.value)}
+                    maxLength={20}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className="w-full rounded-xl border border-slate-700 bg-[#2a3942] px-3.5 py-2.5 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+                  />
+                  {usernameHint()}
+                  {usernameChanged && usernameStatus === 'available' && (
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      Your chats, groups, reactions and read receipts move with you.
+                    </p>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div
+                    aria-readonly="true"
+                    className="flex items-center gap-2 rounded-xl border border-slate-800 bg-[#182229] px-3.5 py-2.5 text-xs text-slate-400"
+                  >
+                    <Lock className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                    <span className="truncate">{username}</span>
+                  </div>
+                  <p className="mt-1 text-[10px] text-slate-500">
+                    Usernames are permanent. Only the founder can change a username.
+                  </p>
+                </>
               )}
             </div>
 
@@ -527,7 +494,11 @@ export default function UserProfileModal({
             <div>
               <label className="block text-xs font-semibold text-slate-300 mb-1">
                 Current password
-                {!needsCurrentPassword && <span className="text-slate-500 font-normal"> (only needed to change username or password)</span>}
+                {!needsCurrentPassword && (
+                  <span className="text-slate-500 font-normal">
+                    {canChangeUsername ? ' (only needed to change username or password)' : ' (only needed to change your password)'}
+                  </span>
+                )}
               </label>
               <div className="relative">
                 <KeyRound className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
