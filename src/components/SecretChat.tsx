@@ -7,7 +7,7 @@ import {
   Image as ImageIcon, Reply, Loader2, ArrowLeft, Pencil, Check,
   ChevronDown, ChevronRight, Info, UserMinus, Search, Smile, Copy,
   SmilePlus, ArrowDown, History, Film, Camera,
-  ListChecks
+  ListChecks, AtSign
 } from 'lucide-react';
 import { database } from '@/lib/firebase';
 import { ref, push, onValue, get, set, onDisconnect, update, remove, query, limitToLast } from 'firebase/database';
@@ -18,6 +18,7 @@ import HeartDayOverlay from './HeartDayOverlay';
 import MusicPlayer from './MusicPlayer';
 import DeletedMessagesReviewer from './DeletedMessagesReviewer';
 import { badgeBackgroundStyle, getBadgePresentation, normaliseBadgeColors, type UserProfileData } from '@/lib/badges';
+import { isValidUsername, renameAccount } from '@/lib/accountRename';
 /* 17th-of-the-month heart theme (pink / black / creme). Separate stylesheet;
    inert unless the heart-day class is applied below. */
 import { useHeartThemeDay, getChatAccents, HEART_THEME_CLASS } from '@/lib/heartDay';
@@ -321,6 +322,10 @@ export default function SecretChat({ onClose }: SecretChatProps) {
   const [adminConfirmUsername, setAdminConfirmUsername] = useState('');
   const [adminError, setAdminError] = useState('');
   const [deletingAccount, setDeletingAccount] = useState(false);
+  // Founder-only account rename (Administration panel)
+  const [adminNewUsername, setAdminNewUsername] = useState('');
+  const [renamingAccount, setRenamingAccount] = useState(false);
+  const [adminNotice, setAdminNotice] = useState('');
 
   // Founder-only: the passcode asked for before the chat UI opens.
   const [currentEntryCode, setCurrentEntryCode] = useState(DEFAULT_CHAT_ENTRY_CODE);
@@ -488,7 +493,31 @@ export default function SecretChat({ onClose }: SecretChatProps) {
   useEffect(() => {
     let pendingVerification = Boolean(readStoredChatUser());
     let latestUsers: string[] = [];
+    let latestRenames: Record<string, { from?: unknown; at?: unknown }> = {};
+    let renamesLoaded = false;
+    let renameHoldUsed = false;
     let graceTimerId: number | undefined;
+
+    /* If the founder renamed the signed-in account, its old key is gone but
+       accountRenames/{newName} records where it went. Follow the chain (a
+       user renamed twice) to the newest name. */
+    const renamedTargetFor = (name: string, users: string[]): string | null => {
+      const visited = new Set<string>([name]);
+      let current = name;
+      for (;;) {
+        let next: string | null = null;
+        for (const [to, entry] of Object.entries(latestRenames)) {
+          if (entry && entry.from === current && !visited.has(to)) {
+            next = to;
+            break;
+          }
+        }
+        if (!next) return current === name ? null : current;
+        visited.add(next);
+        current = next;
+        if (users.includes(current)) return current;
+      }
+    };
 
     const evaluateSignedInAccount = (users: string[]) => {
       const signedInUser = currentUserRef.current;
@@ -532,6 +561,30 @@ export default function SecretChat({ onClose }: SecretChatProps) {
         accountRenameRef.current = null;
       }
 
+      // A founder rename that happened while this client was open: move the
+      // session across instead of signing out.
+      const renamedTo = renamedTargetFor(signedInUser, users);
+      if (renamedTo && users.includes(renamedTo)) {
+        accountRemovedHandledRef.current = false;
+        accountRenameRef.current = null;
+        persistStoredChatUser(renamedTo);
+        applyCurrentUser(renamedTo);
+        return;
+      }
+
+      // The users and accountRenames snapshots race each other. If the rename
+      // info has not arrived yet, hold the sign-out until it does (or the
+      // rename read settles), so a rename is never mistaken for a deletion.
+      if (!renamesLoaded && !renameHoldUsed) {
+        renameHoldUsed = true;
+        if (graceTimerId !== undefined) window.clearTimeout(graceTimerId);
+        graceTimerId = window.setTimeout(() => {
+          graceTimerId = undefined;
+          evaluateSignedInAccount(latestUsers);
+        }, RENAME_GRACE_MS);
+        return;
+      }
+
       clearSessionForRemovedAccount();
     };
 
@@ -547,7 +600,18 @@ export default function SecretChat({ onClose }: SecretChatProps) {
         pendingVerification = false;
         const restoredUser = readStoredChatUser();
         setIsVerifyingSession(false);
+        const renamedRestored = restoredUser ? renamedTargetFor(restoredUser, users) : null;
         if (restoredUser && users.includes(restoredUser)) {
+          accountRemovedHandledRef.current = false;
+          applyCurrentUser(restoredUser);
+        } else if (restoredUser && renamedRestored && users.includes(renamedRestored)) {
+          accountRemovedHandledRef.current = false;
+          persistStoredChatUser(renamedRestored);
+          applyCurrentUser(renamedRestored);
+        } else if (restoredUser && !renamesLoaded) {
+          // The rename-history snapshot has not landed yet: the stored name may
+          // simply have been renamed. Continue for now; the renames listener
+          // finishes the check (moves the session or signs out).
           accountRemovedHandledRef.current = false;
           applyCurrentUser(restoredUser);
         } else {
@@ -558,6 +622,16 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       }
 
       evaluateSignedInAccount(users);
+    });
+
+    // Rename history (one tiny record per rename) + re-evaluate when it changes.
+    const unsubRenames = onValue(ref(database, 'accountRenames'), (snapshot) => {
+      const value = snapshot.val();
+      latestRenames =
+        value && typeof value === 'object' ? (value as Record<string, { from?: unknown; at?: unknown }>) : {};
+      renamesLoaded = true;
+      renameHoldUsed = false;
+      if (!pendingVerification) evaluateSignedInAccount(latestUsers);
     });
 
     // Don't block the app forever if Firebase is unreachable; once a snapshot
@@ -574,6 +648,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       window.clearTimeout(timeoutId);
       if (graceTimerId !== undefined) window.clearTimeout(graceTimerId);
       unsubscribeUsers();
+      unsubRenames();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -1529,6 +1604,67 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       setAdminError('Could not delete this account. Check your connection and try again.');
     } finally {
       setDeletingAccount(false);
+    }
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* FOUNDER: RENAME AN ACCOUNT                                         */
+  /* Mirrors delete: pick an account in Administration, type its new    */
+  /* username, confirm. Every RTDB path that stores the old username is */
+  /* moved across in one atomic update.                                 */
+  /* ------------------------------------------------------------------ */
+  const handleRenameAccount = async () => {
+    if (!currentUser || !isCurrentFounder || !adminTargetUser) return;
+    if (renamingAccount || deletingAccount) return;
+
+    const from = adminTargetUser;
+    const to = adminNewUsername.trim();
+    setAdminError('');
+    setAdminNotice('');
+
+    if (!to) {
+      setAdminError('Type the new username first.');
+      return;
+    }
+    if (to === from) {
+      setAdminError('That is already this account\'s username.');
+      return;
+    }
+    if (!isValidUsername(to)) {
+      setAdminError('Usernames can use letters, numbers, "_" and "-" (3–20 characters).');
+      return;
+    }
+
+    setRenamingAccount(true);
+    try {
+      // Renaming the signed-in founder: tell the watcher not to sign us out
+      // while the old key disappears, then move the session to the new name.
+      const renamingSelf = from === currentUser;
+      if (renamingSelf) {
+        accountRenameRef.current = { from, to, at: Date.now() };
+      }
+      await renameAccount(from, to);
+      await fetchUsersAndProfiles();
+      if (renamingSelf) {
+        accountRenameRef.current = null;
+        accountRemovedHandledRef.current = false;
+        persistStoredChatUser(to);
+        applyCurrentUser(to);
+      }
+      setAdminTargetUser(renamingSelf ? '' : to);
+      setAdminNewUsername('');
+      setAdminConfirmUsername('');
+      setAdminNotice(
+        renamingSelf
+          ? `Renamed to @${to}. Your session now uses the new username.`
+          : `@${from} is now @${to}.`
+      );
+    } catch (err) {
+      if (from === currentUser) accountRenameRef.current = null;
+      console.error('Error renaming account:', err);
+      setAdminError(err instanceof Error && err.message ? err.message : 'Could not rename this account. Check your connection and try again.');
+    } finally {
+      setRenamingAccount(false);
     }
   };
 
@@ -4053,7 +4189,9 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                     setAdminSearch('');
                     setAdminTargetUser('');
                     setAdminConfirmUsername('');
+                    setAdminNewUsername('');
                     setAdminError('');
+                    setAdminNotice('');
                     fetchUsersAndProfiles();
                     setShowAdministrationModal(true);
                   }}
@@ -4108,7 +4246,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
               </div>
               <div>
                 <h3 className="text-base font-bold text-white">Administration</h3>
-                <p className="text-xs text-slate-400">Delete an account and its chat data</p>
+                <p className="text-xs text-slate-400">Rename or delete an account and its chat data</p>
               </div>
             </div>
 
@@ -4138,7 +4276,9 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                     onClick={() => {
                       setAdminTargetUser(user);
                       setAdminConfirmUsername('');
+                      setAdminNewUsername('');
                       setAdminError('');
+                      setAdminNotice('');
                     }}
                     className={`flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
                       adminTargetUser === user
@@ -4154,6 +4294,53 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                 <p className="px-3 py-4 text-center text-xs text-slate-500">No matching accounts.</p>
               )}
             </div>
+
+            {adminTargetUser && (
+              <div className="mt-4 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3.5">
+                <p className="text-xs leading-relaxed text-slate-300">
+                  Change the username of <strong className="text-emerald-300">@{adminTargetUser}</strong>. Their password,
+                  profile, messages, groups, reactions and pins move across automatically.
+                </p>
+                <label className="mt-3 block text-xs font-semibold text-slate-300" htmlFor="admin-new-username">
+                  New username
+                </label>
+                <input
+                  id="admin-new-username"
+                  type="text"
+                  value={adminNewUsername}
+                  onChange={(e) => {
+                    setAdminNewUsername(e.target.value);
+                    setAdminError('');
+                    setAdminNotice('');
+                  }}
+                  maxLength={20}
+                  spellCheck={false}
+                  autoComplete="off"
+                  placeholder={`New name for @${adminTargetUser}`}
+                  className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#111b21] px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-emerald-400 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleRenameAccount()}
+                  disabled={
+                    renamingAccount ||
+                    deletingAccount ||
+                    adminNewUsername.trim().length === 0 ||
+                    adminNewUsername.trim() === adminTargetUser
+                  }
+                  className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-3 py-2.5 text-xs font-bold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {renamingAccount ? <Loader2 className="h-4 w-4 animate-spin" /> : <AtSign className="h-4 w-4" />}
+                  {renamingAccount ? 'Renaming account...' : 'Rename account'}
+                </button>
+              </div>
+            )}
+
+            {adminNotice && (
+              <p role="status" className="mt-3 rounded-lg border border-emerald-500/20 bg-emerald-500/10 p-2.5 text-xs text-emerald-300">
+                {adminNotice}
+              </p>
+            )}
 
             {adminTargetUser && (
               <div className="mt-4 rounded-xl border border-red-500/25 bg-red-500/5 p-3.5">
@@ -4175,7 +4362,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                 <button
                   type="button"
                   onClick={handleDeleteAccount}
-                  disabled={deletingAccount || adminConfirmUsername !== adminTargetUser}
+                  disabled={deletingAccount || renamingAccount || adminConfirmUsername !== adminTargetUser}
                   className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-red-600 px-3 py-2.5 text-xs font-bold text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {deletingAccount ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
