@@ -18,7 +18,14 @@ import HeartDayOverlay from './HeartDayOverlay';
 import MusicPlayer from './MusicPlayer';
 import DeletedMessagesReviewer from './DeletedMessagesReviewer';
 import { badgeBackgroundStyle, getBadgePresentation, normaliseBadgeColors, type UserProfileData } from '@/lib/badges';
-import { isValidUsername, renameAccount } from '@/lib/accountRename';
+import {
+  isValidUsername,
+  renameAccount,
+  requestSessionSignOut,
+  subscribeSessionCommands,
+  clearSessionCommand,
+  clearAllSessionCommands,
+} from '@/lib/accountRename';
 /* 17th-of-the-month heart theme (pink / black / creme). Separate stylesheet;
    inert unless the heart-day class is applied below. */
 import { useHeartThemeDay, getChatAccents, HEART_THEME_CLASS } from '@/lib/heartDay';
@@ -326,6 +333,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
   const [adminNewUsername, setAdminNewUsername] = useState('');
   const [renamingAccount, setRenamingAccount] = useState(false);
   const [adminNotice, setAdminNotice] = useState('');
+  // Founder: sign a selected user out of their device (remote sign-out)
+  const [signingOutUser, setSigningOutUser] = useState(false);
 
   // Founder-only: the passcode asked for before the chat UI opens.
   const [currentEntryCode, setCurrentEntryCode] = useState(DEFAULT_CHAT_ENTRY_CODE);
@@ -653,6 +662,39 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  /* Founder remote sign-out: a sign-out command for the signed-in account
+     ends this session and returns to the revision app. The id marker keeps
+     the same command from firing twice (e.g. after a quick Realtime echo). */
+  const handledSignOutCommandRef = useRef<string | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    if (!currentUser) return;
+    // Commands created before this session subscribed are leftovers from an
+    // earlier sign-out; a fresh login is never signed straight back out.
+    const subscribedAt = Date.now();
+    const unsubscribe = subscribeSessionCommands(currentUser, (command) => {
+      if (handledSignOutCommandRef.current === command.id) return;
+      if (command.at > 0 && command.at < subscribedAt - 2000) return;
+      handledSignOutCommandRef.current = command.id;
+      void clearSessionCommand(currentUser, command.id);
+      if (currentUserRef.current === currentUser) {
+        set(ref(database, `presence/${currentUser}`), null);
+      }
+      clearStoredChatUser();
+      applyCurrentUser(null);
+      setActiveChannel('general');
+      setManualConversations([]);
+      setEditingProfile(false);
+      setShowAdministrationModal(false);
+      setShowSettingsModal(false);
+      setInspectingUser(null);
+      // onClose returns the browser to the NEET Biology revision screen.
+      onCloseRef.current();
+    });
+    return () => unsubscribe();
+  }, [currentUser]);
+
   /* Load the live chat entry code each time Settings opens, so the founder
      panel shows the current value and starts with clean inputs. */
   useEffect(() => {
@@ -940,7 +982,6 @@ export default function SecretChat({ onClose }: SecretChatProps) {
 
     window.addEventListener('keydown', handleEscape);
     return () => window.removeEventListener('keydown', handleEscape);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeMessageMenuId, activeReactionPickerId, actionsVisibleId, selectingMessages, showChannelMenu, editingMessage, replyingTo, expandedImageUrl]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -1091,6 +1132,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             bio: 'Hello! I am using NEET Bio Chat.',
           },
         });
+        // A fresh login is a new session: drop any old sign-out request.
+        await clearAllSessionCommands(cleanUser);
         persistStoredChatUser(cleanUser);
         accountRemovedHandledRef.current = false;
         applyCurrentUser(cleanUser);
@@ -1102,6 +1145,8 @@ export default function SecretChat({ onClose }: SecretChatProps) {
 
         const userData = snapshot.val();
         if (userData.password === cleanPass) {
+          // A fresh login is a new session: drop any old sign-out request.
+          await clearAllSessionCommands(cleanUser);
           persistStoredChatUser(cleanUser);
           accountRemovedHandledRef.current = false;
           applyCurrentUser(cleanUser);
@@ -1123,6 +1168,13 @@ export default function SecretChat({ onClose }: SecretChatProps) {
     applyCurrentUser(null);
     setActiveChannel('general');
     setManualConversations([]);
+  };
+
+  /* Leaving the chat with the Exit button: also drop any pending sign-out
+     command for this account, so the next login starts clean. */
+  const handleExitChat = () => {
+    if (currentUser) void clearAllSessionCommands(currentUser);
+    onClose();
   };
 
   useEffect(() => {
@@ -1665,6 +1717,36 @@ export default function SecretChat({ onClose }: SecretChatProps) {
       setAdminError(err instanceof Error && err.message ? err.message : 'Could not rename this account. Check your connection and try again.');
     } finally {
       setRenamingAccount(false);
+    }
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* FOUNDER: SIGN A USER OUT (remote)                                  */
+  /* Writes a sign-out command for the selected account. That user's     */
+  /* open client hears it, clears its saved session, closes the chat and */
+  /* shows the NEET Biology revision app again. Users who are offline    */
+  /* are signed out the next time they try to use the chat.              */
+  /* ------------------------------------------------------------------ */
+  const handleRemoteSignOut = async () => {
+    if (!currentUser || !isCurrentFounder || !adminTargetUser) return;
+    if (signingOutUser || renamingAccount || deletingAccount) return;
+    const target = adminTargetUser;
+    setAdminError('');
+    setAdminNotice('');
+    if (target === currentUser) {
+      setAdminError('Use the Log Out button in the sidebar to sign yourself out.');
+      return;
+    }
+
+    setSigningOutUser(true);
+    try {
+      await requestSessionSignOut(target, currentUser);
+      setAdminNotice(`Signed @${target} out. Their screen switches back to NEET Biology revision.`);
+    } catch (err) {
+      console.error('Error signing user out:', err);
+      setAdminError('Could not sign this user out. Check your connection and try again.');
+    } finally {
+      setSigningOutUser(false);
     }
   };
 
@@ -2767,7 +2849,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
         {isHeartDay && <HeartDayOverlay />}
         <div className="chat-auth-card relative w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-2xl sm:rounded-3xl sm:p-8">
           <button
-            onClick={onClose}
+            onClick={handleExitChat}
             className="absolute right-5 top-5 flex items-center gap-1.5 rounded-full bg-red-600/10 border border-red-500/20 px-3 py-1.5 text-xs font-bold text-red-500 hover:bg-red-600 hover:text-white transition-all shadow-sm"
           >
             <Power className="h-3.5 w-3.5" /> Exit
@@ -3270,7 +3352,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
             </div>
 
             <button
-              onClick={onClose}
+              onClick={handleExitChat}
               aria-label="Exit secret chat"
               className="flex items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-600/10 px-2.5 py-2.5 text-xs font-bold text-red-400 shadow-md transition-all hover:bg-red-600 hover:text-white sm:px-3.5 sm:py-2"
             >
@@ -4192,6 +4274,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                     setAdminNewUsername('');
                     setAdminError('');
                     setAdminNotice('');
+                    setSigningOutUser(false);
                     fetchUsersAndProfiles();
                     setShowAdministrationModal(true);
                   }}
@@ -4246,7 +4329,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
               </div>
               <div>
                 <h3 className="text-base font-bold text-white">Administration</h3>
-                <p className="text-xs text-slate-400">Rename or delete an account and its chat data</p>
+                <p className="text-xs text-slate-400">Rename, sign out or delete an account</p>
               </div>
             </div>
 
@@ -4279,6 +4362,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                       setAdminNewUsername('');
                       setAdminError('');
                       setAdminNotice('');
+                      setSigningOutUser(false);
                     }}
                     className={`flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
                       adminTargetUser === user
@@ -4325,6 +4409,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                   disabled={
                     renamingAccount ||
                     deletingAccount ||
+                    signingOutUser ||
                     adminNewUsername.trim().length === 0 ||
                     adminNewUsername.trim() === adminTargetUser
                   }
@@ -4333,6 +4418,27 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                   {renamingAccount ? <Loader2 className="h-4 w-4 animate-spin" /> : <AtSign className="h-4 w-4" />}
                   {renamingAccount ? 'Renaming account...' : 'Rename account'}
                 </button>
+              </div>
+            )}
+
+            {adminTargetUser && (
+              <div className="mt-4 rounded-xl border border-amber-500/25 bg-amber-500/5 p-3.5">
+                <p className="text-xs leading-relaxed text-slate-300">
+                  Sign <strong className="text-amber-300">@{adminTargetUser}</strong> out of their device. Their chat
+                  closes and they land back on the NEET Biology revision screen; their account and messages stay intact.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleRemoteSignOut()}
+                  disabled={signingOutUser || renamingAccount || deletingAccount || adminTargetUser === currentUser}
+                  className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-amber-600 px-3 py-2.5 text-xs font-bold text-white transition-colors hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {signingOutUser ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogOut className="h-4 w-4" />}
+                  {signingOutUser ? 'Signing out...' : 'Sign out'}
+                </button>
+                {adminTargetUser === currentUser && (
+                  <p className="mt-2 text-[10px] text-slate-500">Use the Log Out button in the sidebar to sign yourself out.</p>
+                )}
               </div>
             )}
 
@@ -4362,7 +4468,7 @@ export default function SecretChat({ onClose }: SecretChatProps) {
                 <button
                   type="button"
                   onClick={handleDeleteAccount}
-                  disabled={deletingAccount || renamingAccount || adminConfirmUsername !== adminTargetUser}
+                  disabled={deletingAccount || renamingAccount || signingOutUser || adminConfirmUsername !== adminTargetUser}
                   className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg bg-red-600 px-3 py-2.5 text-xs font-bold text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   {deletingAccount ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}

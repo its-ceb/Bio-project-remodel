@@ -1,5 +1,5 @@
 import { database } from '@/lib/firebase';
-import { get, ref, update } from 'firebase/database';
+import { get, onValue, ref, remove, update } from 'firebase/database';
 import type { UserProfileData } from '@/lib/badges';
 
 /* ------------------------------------------------------------------------ */
@@ -143,4 +143,80 @@ export async function renameAccount(
   updates[`accountRenames/${to}`] = { from, to, at: Date.now() };
 
   await update(ref(database), updates);
+}
+
+/* ------------------------------------------------------------------------ */
+/* REMOTE SIGN-OUT (founder Administration panel)                            */
+/* The founder can sign a user out from Administration. Since there is no    */
+/* server, this is a tiny command record in RTDB that the signed-in client  */
+/* listens to: `sessionControl/{username} = { action: 'signout', id, from,  */
+/* at }`. When a client sees a command for its own account it clears the    */
+/* saved session, closes the chat and lands on the revision app.            */
+/* ------------------------------------------------------------------------ */
+
+export const SESSION_CONTROL_PATH = 'sessionControl';
+
+export interface SessionCommand {
+  id: string;
+  from: string;
+  at: number;
+}
+
+interface RawSessionCommand {
+  action?: unknown;
+  id?: unknown;
+  from?: unknown;
+  at?: unknown;
+}
+
+/** Ask the signed-in client of `username` to sign out. */
+export async function requestSessionSignOut(username: string, by: string): Promise<void> {
+  const id = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  await update(ref(database, `${SESSION_CONTROL_PATH}/${username}`), {
+    action: 'signout',
+    id,
+    from: by,
+    at: Date.now(),
+  });
+}
+
+/** Listen for sign-out commands addressed to `username`. Returns an unsubscribe. */
+export function subscribeSessionCommands(
+  username: string,
+  onCommand: (command: SessionCommand) => void
+): () => void {
+  return onValue(ref(database, `${SESSION_CONTROL_PATH}/${username}`), (snapshot) => {
+    const raw = snapshot.val() as RawSessionCommand | null;
+    if (!raw || typeof raw !== 'object') return;
+    if (raw.action !== 'signout') return;
+    onCommand({
+      id: typeof raw.id === 'string' ? raw.id : `${String(raw.at ?? '')}`,
+      from: typeof raw.from === 'string' ? raw.from : '',
+      at: typeof raw.at === 'number' ? raw.at : 0,
+    });
+  });
+}
+
+/** Remove a handled command so it does not fire again. */
+export async function clearSessionCommand(username: string, commandId: string): Promise<void> {
+  try {
+    const commandRef = ref(database, `${SESSION_CONTROL_PATH}/${username}`);
+    const snapshot = await get(commandRef);
+    const raw = snapshot.val() as RawSessionCommand | null;
+    if (raw && (typeof raw.id !== 'string' || raw.id === commandId)) {
+      await remove(commandRef);
+    }
+  } catch {
+    // Best effort: a leftover command only means one extra sign-out click.
+  }
+}
+
+/** Drop any pending sign-out command for a user (called on a fresh login so
+    an old request never signs the new session straight back out). */
+export async function clearAllSessionCommands(username: string): Promise<void> {
+  try {
+    await remove(ref(database, `${SESSION_CONTROL_PATH}/${username}`));
+  } catch {
+    // Best effort only.
+  }
 }
